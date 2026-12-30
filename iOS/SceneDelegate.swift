@@ -447,6 +447,37 @@ enum SubCrypto {
         out.removeSubrange(numOut..<out.count)
         return out
     }
+
+    static func aesECB(_ data: Data, key: String, decrypt: Bool, padding: Bool) -> Data? {
+        let k = Array(key.utf8)
+        guard k.count == kCCKeySizeAES128 || k.count == kCCKeySizeAES192 || k.count == kCCKeySizeAES256, !data.isEmpty else { return nil }
+        var out = Data(count: data.count + kCCBlockSizeAES128)
+        let outLen = out.count
+        var numOut = 0
+        let opts = CCOptions(kCCOptionECBMode) | CCOptions(padding ? kCCOptionPKCS7Padding : 0)
+        let iv = Data(count: kCCBlockSizeAES128)
+        let status: Int32 = out.withUnsafeMutableBytes { outBuf in
+            data.withUnsafeBytes { dataBuf in
+                key.withCString { keyPtr in
+                    iv.withUnsafeBytes { ivPtr in
+                        CCCrypt(
+                            decrypt ? CCOperation(kCCDecrypt) : CCOperation(kCCEncrypt),
+                            CCAlgorithm(kCCAlgorithmAES),
+                            opts,
+                            keyPtr, k.count,
+                            ivPtr.baseAddress,
+                            dataBuf.baseAddress, data.count,
+                            outBuf.baseAddress, outLen,
+                            &numOut
+                        )
+                    }
+                }
+            }
+        }
+        guard status == kCCSuccess else { return nil }
+        out.removeSubrange(numOut..<out.count)
+        return out
+    }
 }
 
 @objc protocol JSSymCryptoExports: JSExport {
@@ -470,16 +501,27 @@ final class JSSymCrypto: NSObject, JSSymCryptoExports {
         return !t.contains("NOPADDING")
     }
 
+    private var usesECB: Bool {
+        transformation.uppercased().contains("ECB")
+    }
+
     func decrypt(_ s: String) -> String {
-        guard let data = Data(base64Encoded: s.replacingOccurrences(of: "\n", with: "").replacingOccurrences(of: "\r", with: "")) else { return "" }
-        guard let out = SubCrypto.aesCBC(data, key: key, iv: iv, decrypt: true, padding: usesPadding) else { return "" }
-        return String(data: out, encoding: .utf8) ?? ""
+        let t = s.replacingOccurrences(of: "\n", with: "").replacingOccurrences(of: "\r", with: "")
+        guard let data = Data(base64Encoded: t) else { return "" }
+        let out = usesECB
+            ? SubCrypto.aesECB(data, key: key, decrypt: true, padding: usesPadding)
+            : SubCrypto.aesCBC(data, key: key, iv: iv, decrypt: true, padding: usesPadding)
+        guard let o = out else { return "" }
+        return String(data: o, encoding: .utf8) ?? ""
     }
 
     func encrypt(_ s: String) -> String {
         guard let data = s.data(using: .utf8) else { return "" }
-        guard let out = SubCrypto.aesCBC(data, key: key, iv: iv, decrypt: false, padding: usesPadding) else { return "" }
-        return out.base64EncodedString()
+        let out = usesECB
+            ? SubCrypto.aesECB(data, key: key, decrypt: false, padding: usesPadding)
+            : SubCrypto.aesCBC(data, key: key, iv: iv, decrypt: false, padding: usesPadding)
+        guard let o = out else { return "" }
+        return o.base64EncodedString()
     }
 }
 
