@@ -24,7 +24,7 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         let libraryViewController = UINavigationController(rootViewController: LibraryViewController())
         let browseViewController = UINavigationController(rootViewController: BrowseViewController())
         let historyViewController = UIHostingController(rootView: SubscriptionRootView())
-        let searchViewController = UINavigationController(rootViewController: SearchViewController())
+        let searchViewController = UIHostingController(rootView: SubFavView())
         let settingsViewController = UINavigationController(rootViewController: SettingsViewController())
         libraryViewController.tabBarItem = UITabBarItem(
             title: NSLocalizedString("LIBRARY", comment: ""),
@@ -42,8 +42,8 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
             tag: 2
         )
         searchViewController.tabBarItem = UITabBarItem(
-            title: NSLocalizedString("SEARCH", comment: ""),
-            image: UIImage(systemName: "magnifyingglass"),
+            title: NSLocalizedString("收藏", comment: ""),
+            image: UIImage(systemName: "star"),
             tag: 3
         )
         settingsViewController.tabBarItem = UITabBarItem(
@@ -1515,6 +1515,7 @@ struct SubPlayRequest: Identifiable {
 struct SubDetailView: View {
     let source: SubSource
     let item: SubArticle
+    @ObservedObject private var fav = SubFavStore.shared
     @State private var eps: [Int] = [1]
     @State private var contentHTML: String = ""
     @State private var loading = false
@@ -1531,13 +1532,29 @@ struct SubDetailView: View {
                 Text(item.title).font(.title3).bold()
                 if !item.pubDate.isEmpty { Text(item.pubDate).font(.caption).foregroundColor(.secondary) }
                 if !item.desc.isEmpty { Text(item.desc).font(.footnote).foregroundColor(.secondary) }
-                Button {
-                    request(1)
-                } label: {
-                    Label("开始播放", systemImage: "play.fill")
+                HStack(spacing: 12) {
+                    Button {
+                        request(1)
+                    } label: {
+                        Label("开始播放", systemImage: "play.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(loading)
+                    Button {
+                        fav.toggle(item: item, source: source)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: fav.isFav(link: item.link, sourceUrl: source.sourceUrl) ? "star.fill" : "star")
+                                .foregroundColor(fav.isFav(link: item.link, sourceUrl: source.sourceUrl) ? Color.yellow : Color.secondary)
+                            Text(fav.isFav(link: item.link, sourceUrl: source.sourceUrl) ? "已收藏" : "未收藏")
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(Color.gray.opacity(0.15))
+                        .cornerRadius(8)
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(loading)
                 if loading { ProgressView("解析剧集…") }
                 if !message.isEmpty { Text(message).font(.caption).foregroundColor(.secondary) }
                 if eps.count > 1 {
@@ -2429,5 +2446,101 @@ final class SubRelayServer {
             out.append(data)
             conn.send(content: out, completion: .contentProcessed { _ in conn.cancel() })
         }.resume()
+    }
+}
+
+
+struct SubFavItem: Codable, Identifiable {
+    var id: String
+    var title: String
+    var image: String
+    var desc: String
+    var link: String
+    var sourceUrl: String
+    var sourceName: String
+}
+
+final class SubFavStore: ObservableObject {
+    static let shared = SubFavStore()
+    @Published var items: [SubFavItem] = []
+    private let key = "Subs.favs.v1"
+
+    init() { load() }
+
+    func load() {
+        if let d = UserDefaults.standard.data(forKey: key),
+           let a = try? JSONDecoder().decode([SubFavItem].self, from: d) {
+            items = a
+        }
+    }
+
+    func save() {
+        if let d = try? JSONEncoder().encode(items) {
+            UserDefaults.standard.set(d, forKey: key)
+        }
+    }
+
+    private func favID(_ link: String, _ sourceUrl: String) -> String { sourceUrl + "|" + link }
+
+    func isFav(link: String, sourceUrl: String) -> Bool { items.contains { $0.id == favID(link, sourceUrl) } }
+
+    func toggle(item: SubArticle, source: SubSource) {
+        let id = favID(item.link, source.sourceUrl)
+        if let i = items.firstIndex(where: { $0.id == id }) {
+            items.remove(at: i)
+        } else {
+            items.insert(SubFavItem(id: id, title: item.title, image: item.image, desc: item.desc, link: item.link,
+                                    sourceUrl: source.sourceUrl, sourceName: source.sourceName), at: 0)
+        }
+        save()
+    }
+
+    func remove(_ item: SubFavItem) {
+        items.removeAll { $0.id == item.id }
+        save()
+    }
+}
+
+struct SubFavView: View {
+    @ObservedObject var store = SubFavStore.shared
+
+    var body: some View {
+        NavigationView {
+            List {
+                if store.items.isEmpty {
+                    Text("还没有收藏，点进视频详情按「收藏」").foregroundColor(.secondary)
+                }
+                ForEach(store.items) { f in
+                    if let src = SubStore.shared.sources.first(where: { $0.sourceUrl == f.sourceUrl }) {
+                        NavigationLink {
+                            SubDetailView(source: src, item: SubArticle(title: f.title, link: f.link, image: f.image, pubDate: "", desc: f.desc))
+                        } label: {
+                            row(f)
+                        }
+                    } else {
+                        row(f)
+                    }
+                }
+                .onDelete { idx in
+                    for i in idx { store.remove(store.items[i]) }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle("收藏")
+        }
+        .navigationViewStyle(.stack)
+    }
+
+    private func row(_ f: SubFavItem) -> some View {
+        HStack(spacing: 10) {
+            SubRemoteImage(url: f.image).frame(width: 64, height: 88).cornerRadius(6)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(f.title).lineLimit(2)
+                if !f.desc.isEmpty {
+                    Text(f.desc).font(.caption).foregroundColor(.secondary).lineLimit(2)
+                }
+                Text(f.sourceName).font(.caption2).foregroundColor(.secondary)
+            }
+        }
     }
 }
