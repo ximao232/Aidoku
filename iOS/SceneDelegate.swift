@@ -9,6 +9,7 @@
 import UIKit
 import SwiftUI
 import AVFoundation
+import Network
 import JavaScriptCore
 import SwiftSoup
 import WebKit
@@ -1243,6 +1244,8 @@ final class SubSourceModel: ObservableObject {
     @Published var loading = false
     @Published var error = ""
     @Published var noMore = false
+    @Published var searchMode = false
+    private var lastKeyword = ""
     private var source: SubSource?
     private var page = 1
     private var token = 0
@@ -1254,15 +1257,29 @@ final class SubSourceModel: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async {
             let chs = SubParser(s).channels()
             DispatchQueue.main.async {
-                self.channels = chs
+                var all = chs
+                if !s.str("searchUrl").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !all.isEmpty {
+                    all.insert(SubChannel(title: "搜索", template: "", url: ""), at: 1)
+                }
+                self.channels = all
                 self.loading = false
-                if let c = chs.first { self.select(c) } else { self.error = "没有发现频道（sortUrl 为空）" }
+                if let c = all.first { self.select(c) } else { self.error = "没有发现频道（sortUrl 为空）" }
             }
         }
     }
 
     func select(_ ch: SubChannel) {
         guard let s = source else { return }
+        if ch.title == "搜索" && ch.template.isEmpty {
+            searchMode = true
+            token += 1
+            items = []
+            error = ""
+            loading = false
+            noMore = false
+            return
+        }
+        searchMode = false
         token += 1
         let my = token
         page = 1
@@ -1281,8 +1298,53 @@ final class SubSourceModel: ObservableObject {
         }
     }
 
+    func doSearch(_ kw: String) {
+        guard let s = source else { return }
+        let k = kw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !k.isEmpty else { return }
+        lastKeyword = k
+        searchMode = true
+        token += 1
+        let my = token
+        page = 1
+        loading = true
+        error = ""
+        items = []
+        noMore = false
+        DispatchQueue.global(qos: .userInitiated).async {
+            let list = SubParser(s).search(keyword: k, page: 1)
+            DispatchQueue.main.async {
+                guard my == self.token else { return }
+                self.items = list
+                self.loading = false
+                if list.isEmpty { self.error = "没有搜索结果" }
+            }
+        }
+    }
+
     func loadMore(_ ch: SubChannel) {
         guard let s = source, !loading else { return }
+        if searchMode {
+            let kw = lastKeyword
+            guard !kw.isEmpty else { return }
+            token += 1
+            let my = token
+            loading = true
+            let next = page + 1
+            DispatchQueue.global(qos: .userInitiated).async {
+                let more = SubParser(s).search(keyword: kw, page: next)
+                DispatchQueue.main.async {
+                    guard my == self.token else { return }
+                    let links = Set(self.items.map { $0.link })
+                    let added = more.filter { !links.contains($0.link) }
+                    self.page = next
+                    self.items.append(contentsOf: added)
+                    self.loading = false
+                    if added.isEmpty { self.noMore = true }
+                }
+            }
+            return
+        }
         token += 1
         let my = token
         loading = true
@@ -1307,9 +1369,21 @@ struct SubSourceView: View {
     let source: SubSource
     @StateObject private var model = SubSourceModel()
     @State private var selected: SubChannel?
+    @State private var searchText = ""
 
     var body: some View {
         VStack(spacing: 0) {
+            if model.searchMode {
+                HStack(spacing: 8) {
+                    TextField("输入关键词搜索", text: $searchText)
+                        .textFieldStyle(.roundedBorder)
+                        .submitLabel(.search)
+                    Button("搜索") { model.doSearch(searchText) }
+                }
+                .padding(.horizontal)
+                .padding(.vertical, 6)
+                Divider()
+            }
             if !model.channels.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -1387,8 +1461,10 @@ struct SubDetailView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                SubRemoteImage(url: item.image, decodeJS: source.str("coverDecodeJs"), headers: SubParser.defaultHeaders(source), xorKey: Int(source.str("coverXor")) ?? 0)
-                    .frame(maxWidth: .infinity).frame(height: 260).clipped()
+                GeometryReader { g in
+                    SubRemoteImage(url: item.image, decodeJS: source.str("coverDecodeJs"), headers: SubParser.defaultHeaders(source), xorKey: Int(source.str("coverXor")) ?? 0)
+                        .frame(width: g.size.width, height: 260).clipped()
+                }.frame(height: 260)
                 Text(item.title).font(.title3).bold()
                 if !item.pubDate.isEmpty { Text(item.pubDate).font(.caption).foregroundColor(.secondary) }
                 if !item.desc.isEmpty { Text(item.desc).font(.footnote).foregroundColor(.secondary) }
@@ -1450,6 +1526,8 @@ final class SubPlayerModel: NSObject, ObservableObject, WKScriptMessageHandler, 
     @Published var playing = false
     @Published var message = "正在解析播放地址…"
     @Published var webView: WKWebView?
+    @Published var ready = false
+    @Published var isVertical = false
 
     private var timeObserver: Any?
     private var boostOn = false
@@ -1458,6 +1536,10 @@ final class SubPlayerModel: NSObject, ObservableObject, WKScriptMessageHandler, 
     private var endObserver: NSObjectProtocol?
     private var timeoutWork: DispatchWorkItem?
     private var statusObs: NSKeyValueObservation?
+    private var relay: SubRelayServer?
+    private var resolvedIPs: [String] = []
+    private var originalHost = ""
+    private var originalPath = ""
     private var altCandidates: [(String, [String: String])] = []
     private var altIndex = 0
 
@@ -1493,6 +1575,13 @@ final class SubPlayerModel: NSObject, ObservableObject, WKScriptMessageHandler, 
         statusObs = nil
         loadedURL = ""
         boostOn = false
+        ready = false
+        isVertical = false
+        relay?.stop()
+        relay = nil
+        resolvedIPs = []
+        originalHost = ""
+        originalPath = ""
         player.pause()
         player.replaceCurrentItem(with: nil)
         position = 0
@@ -1520,8 +1609,12 @@ final class SubPlayerModel: NSObject, ObservableObject, WKScriptMessageHandler, 
         loadedURL = s
         timeoutWork?.cancel()
         timeoutWork = nil
-        altCandidates = []
-        altIndex = 0
+        relay?.stop()
+        relay = nil
+        resolvedIPs = []
+        originalHost = ""
+        originalPath = ""
+        ready = false
         guard let u = URL(string: s) else {
             message = "播放地址无效"
             return
@@ -1529,19 +1622,14 @@ final class SubPlayerModel: NSObject, ObservableObject, WKScriptMessageHandler, 
         startItem(u, hdrs: headers)
         stopWeb()
         guard let host = u.host, host.contains("."), !isIP(host) else { return }
+        originalHost = host
+        originalPath = u.path + (u.query.map { "?" + $0 } ?? "")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let ips = SubDoH.resolve(host)
             DispatchQueue.main.async {
-                guard let self = self, self.loadedURL == s, !ips.isEmpty else { return }
-                var hh = self.headers
-                hh["Host"] = host
-                var list: [(String, [String: String])] = []
-                let q = u.query.map { "?" + $0 } ?? ""
-                for ip in ips.prefix(4) {
-                    if let alt = URL(string: "http://" + ip + u.path + q) { list.append((alt.absoluteString, hh)) }
-                }
-                self.altCandidates = list
-                if self.player.currentItem?.status == .failed || self.player.currentItem == nil { self.tryNextAlt() }
+                guard let self = self, self.loadedURL == s else { return }
+                self.resolvedIPs = ips
+                if self.player.currentItem?.status == .failed || self.player.currentItem == nil { self.startRelayPlay() }
             }
         }
     }
@@ -1555,28 +1643,39 @@ final class SubPlayerModel: NSObject, ObservableObject, WKScriptMessageHandler, 
         let item = AVPlayerItem(asset: AVURLAsset(url: u, options: opts))
         player.replaceCurrentItem(with: item)
         playing = false
+        ready = false
         message = ""
         statusObs = item.observe(\.status, options: [.new]) { [weak self] it, _ in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 if it.status == .failed {
-                    if self.tryNextAlt() { return }
-                    self.playing = false
-                    self.message = "播放失败：" + (it.error?.localizedDescription ?? "未知错误")
+                    if self.relay == nil { self.startRelayPlay() }
+                    if self.relay == nil {
+                        self.playing = false
+                        self.message = "播放失败：" + (it.error?.localizedDescription ?? "未知错误")
+                    }
                 } else if it.status == .readyToPlay {
+                    self.ready = true
                     self.message = ""
+                    let sz = it.presentationSize
+                    if sz.width > 0 && sz.height > 0 { self.isVertical = sz.height > sz.width }
                 }
             }
         }
     }
 
-    @discardableResult
-    private func tryNextAlt() -> Bool {
-        guard altIndex < altCandidates.count else { return false }
-        let (u, h) = altCandidates[altIndex]
-        altIndex += 1
-        if let url = URL(string: u) { startItem(url, hdrs: h) }
-        return true
+    private func startRelayPlay() {
+        guard relay == nil, !resolvedIPs.isEmpty else { return }
+        let r = SubRelayServer()
+        relay = r
+        r.start(host: originalHost, ips: resolvedIPs, headers: headers, { [weak self] port in
+            guard let self = self else { return }
+            if let u = URL(string: "http://127.0.0.1:\(port)/h/\(self.originalHost)\(self.originalPath)") {
+                self.startItem(u, hdrs: self.headers)
+            }
+        }, onFailed: { [weak self] in
+            DispatchQueue.main.async { self?.message = "播放失败：CDN 中转启动失败" }
+        })
     }
 
     func start(html: String, base: URL?, headers: [String: String]) {
@@ -1751,6 +1850,8 @@ final class SubPlayerModel: NSObject, ObservableObject, WKScriptMessageHandler, 
         statusObs = nil
         player.pause()
         player.replaceCurrentItem(with: nil)
+        relay?.stop()
+        relay = nil
         stopWeb()
         if let o = timeObserver {
             player.removeTimeObserver(o)
@@ -1791,6 +1892,29 @@ struct SubSniffHost: UIViewRepresentable {
     }
 }
 
+struct SubLoadingGradient: View {
+    @State private var on = false
+
+    var body: some View {
+        VStack(spacing: 12) {
+            ZStack {
+                Capsule().fill(Color.white.opacity(0.12))
+                Capsule()
+                    .fill(LinearGradient(colors: [.white.opacity(0.0), .white.opacity(0.85), .white.opacity(0.0)],
+                                         startPoint: .leading, endPoint: .trailing))
+                    .frame(width: 70)
+                    .offset(x: on ? 65 : -65)
+            }
+            .frame(width: 200, height: 6)
+            .clipped()
+            Text("正在加载视频…").font(.footnote).foregroundColor(.white.opacity(0.7))
+        }
+        .onAppear {
+            withAnimation(.easeInOut(duration: 1.1).repeatForever(autoreverses: false)) { on = true }
+        }
+    }
+}
+
 struct SubPlayerScreen: View {
     let source: SubSource
     let item: SubArticle
@@ -1806,6 +1930,7 @@ struct SubPlayerScreen: View {
     @State private var hintWork: DispatchWorkItem?
     @State private var landscape = false
     @State private var showControls = true
+    @State private var hideWork: DispatchWorkItem?
     @State private var seekBase: Double = -1
     @State private var seekPreview = ""
 
@@ -1814,47 +1939,46 @@ struct SubPlayerScreen: View {
             ZStack {
                 Color.black.ignoresSafeArea()
                 videoArea(geo)
-                if !landscape || showControls {
+                if !model.ready {
+                    SubLoadingGradient()
+                } else if showControls {
                     VStack(spacing: 0) {
                         topBar
                         Spacer()
                         bottomBar
                     }
                 }
-                centerButton
-                if !hint.isEmpty {
-                    Text(hint).foregroundColor(.yellow).font(.caption)
-                }
-                if !seekPreview.isEmpty {
-                    Text(seekPreview).foregroundColor(.white).font(.headline)
-                }
-                SubSniffHost(webView: model.webView).frame(width: 1, height: 1).opacity(0.01)
+                if model.ready { centerButton }
+                if !hint.isEmpty { Text(hint).foregroundColor(.yellow).font(.caption) }
+                if !seekPreview.isEmpty { Text(seekPreview).foregroundColor(.white).font(.headline) }
+                SubSniffHost(webView: model.webView).frame(width: 1, height: 1).opacity(0.01).allowsHitTesting(false)
             }
         }
         .onAppear { startEpisode(episode) }
+        .onChange(of: model.ready) { r in
+            if r { scheduleHide() } else { hideWork?.cancel(); withAnimation(.easeInOut(duration: 0.15)) { showControls = true } }
+        }
         .onDisappear {
+            hideWork?.cancel()
             model.stop()
             if landscape { SubOrientation.set(.portrait) }
         }
     }
 
     private func videoArea(_ geo: GeometryProxy) -> some View {
-        SubVideoView(player: model.player)
-            .frame(width: geo.size.width, height: landscape ? geo.size.height : 220)
+        let full = landscape || model.isVertical
+        return SubVideoView(player: model.player)
+            .frame(width: geo.size.width, height: full ? geo.size.height : 220)
             .contentShape(Rectangle())
             .onTapGesture(count: 2) { model.toggle() }
-            .onTapGesture(count: 1) {
-                if landscape { withAnimation { showControls.toggle() } }
-            }
-            .onLongPressGesture(minimumDuration: 0.25, maximumDistance: 40, pressing: { on in model.boost(on) }, perform: {})
+            .onTapGesture(count: 1) { singleTap() }
             .simultaneousGesture(
                 DragGesture(minimumDistance: 25)
                     .onChanged { v in
                         guard abs(v.translation.width) > abs(v.translation.height) else { return }
                         if seekBase < 0 { seekBase = model.position }
                         let target = seekBase + Double(v.translation.width) / 8.0
-                        let clamped = max(0, min(target, max(model.duration, 0.1)))
-                        seekPreview = "快进到 " + SubTime.fmt(clamped)
+                        seekPreview = "快进到 " + SubTime.fmt(max(0, min(target, max(model.duration, 0.1))))
                     }
                     .onEnded { v in
                         if seekBase >= 0 {
@@ -1867,15 +1991,51 @@ struct SubPlayerScreen: View {
             )
     }
 
+    private func singleTap() {
+        if showControls && model.ready {
+            hideWork?.cancel()
+            withAnimation(.easeInOut(duration: 0.25)) { showControls = false }
+        } else {
+            scheduleHide()
+        }
+    }
+
+    private func scheduleHide() {
+        hideWork?.cancel()
+        withAnimation(.easeInOut(duration: 0.2)) { showControls = true }
+        let w = DispatchWorkItem {
+            withAnimation(.easeInOut(duration: 0.35)) { self.showControls = false }
+        }
+        hideWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: w)
+    }
+
+    private func barButton(_ title: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .foregroundColor(.white)
+                .font(.subheadline)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
     private var topBar: some View {
-        HStack {
-            Button("关闭") { close() }.foregroundColor(.white)
+        HStack(spacing: 2) {
+            barButton("关闭") { close() }
             Spacer()
             Text("第\(episode)集").foregroundColor(.white).font(.headline)
             Spacer()
-            Button(landscape ? "竖屏" : "横屏") { toggleOrientation() }.foregroundColor(.white)
-            Button("下一集") { nextEpisode() }.foregroundColor(.white).padding(.leading, 10)
-        }.padding()
+            barButton(landscape ? "竖屏" : "横屏") { toggleOrientation() }
+            barButton("下一集") { nextEpisode() }
+        }
+        .padding(.horizontal, 6)
+        .frame(maxWidth: .infinity)
+        .background(Color.black.opacity(0.25))
+        .contentShape(Rectangle())
+        .onTapGesture { }
     }
 
     private var bottomBar: some View {
@@ -1891,7 +2051,13 @@ struct SubPlayerScreen: View {
                 Spacer()
                 Text(SubTime.fmt(model.duration)).font(.caption).foregroundColor(.white)
             }
-        }.padding()
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity)
+        .background(Color.black.opacity(0.25))
+        .contentShape(Rectangle())
+        .onTapGesture { }
     }
 
     private var centerButton: some View {
@@ -1899,8 +2065,10 @@ struct SubPlayerScreen: View {
             Image(systemName: model.playing ? "pause.circle.fill" : "play.circle.fill")
                 .font(.system(size: 56))
                 .foregroundColor(.white.opacity(0.85))
+                .contentShape(Rectangle())
         }
-        .opacity((landscape && !showControls && model.playing) ? 0 : 1)
+        .opacity((!showControls && model.playing) ? 0 : 1)
+        .allowsHitTesting(showControls || !model.playing)
     }
 
     private func close() {
@@ -1948,12 +2116,11 @@ struct SubPlayerScreen: View {
     private func toggleOrientation() {
         landscape.toggle()
         if landscape {
-            showControls = false
             SubOrientation.set(.landscapeRight)
         } else {
-            showControls = true
             SubOrientation.set(.portrait)
         }
+        scheduleHide()
     }
 }
 
@@ -2015,5 +2182,72 @@ final class SubSourceCache {
         cache[url] = o
         lock.unlock()
         return o
+    }
+}
+
+final class SubRelayServer {
+    private var listener: NWListener?
+    private let queue = DispatchQueue(label: "sub.relay")
+    private var host = ""
+    private var ips: [String] = []
+    private var headers: [String: String] = [:]
+    private var ipIdx = 0
+
+    func start(host: String, ips: [String], headers: [String: String], _ ready: @escaping (UInt16) -> Void, onFailed: @escaping () -> Void) {
+        self.host = host
+        self.ips = ips
+        self.headers = headers
+        do {
+            let l = try NWListener(using: .tcp)
+            l.newConnectionHandler = { [weak self] conn in self?.handle(conn) }
+            l.stateUpdateHandler = { st in
+                guard case .ready = st, let p = l.port?.rawValue else { return }
+                DispatchQueue.main.async { ready(p) }
+            }
+            l.start(queue: queue)
+            listener = l
+        } catch {
+            DispatchQueue.main.async { onFailed() }
+        }
+    }
+
+    func stop() {
+        listener?.cancel()
+        listener = nil
+    }
+
+    private func handle(_ conn: NWConnection) {
+        conn.start(queue: queue)
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, _, _ in
+            guard let self = self, let data = data, let head = String(data: data, encoding: .utf8) else { conn.cancel(); return }
+            guard let first = head.components(separatedBy: "\r\n").first else { conn.cancel(); return }
+            let parts = first.components(separatedBy: " ")
+            guard parts.count >= 2, let r = parts[1].range(of: "/h/") else { conn.cancel(); return }
+            let rest = String(parts[1][r.upperBound...])
+            guard let slash = rest.firstIndex(of: "/") else { conn.cancel(); return }
+            self.fetch(host: String(rest[..<slash]), path: String(rest[slash...]), conn: conn)
+        }
+    }
+
+    private func fetch(host: String, path: String, conn: NWConnection) {
+        guard !ips.isEmpty else { conn.cancel(); return }
+        let ip = ips[ipIdx % ips.count]
+        guard let u = URL(string: "http://\(ip)\(path)") else { conn.cancel(); return }
+        var req = URLRequest(url: u, timeoutInterval: 20)
+        req.setValue(host, forHTTPHeaderField: "Host")
+        for (k, v) in headers where k.lowercased() != "host" { req.setValue(v, forHTTPHeaderField: k) }
+        URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
+            guard let self = self else { conn.cancel(); return }
+            guard let data = data, let http = resp as? HTTPURLResponse else {
+                self.ipIdx += 1
+                self.fetch(host: host, path: path, conn: conn)
+                return
+            }
+            let ct = http.value(forHTTPHeaderField: "Content-Type") ?? "application/octet-stream"
+            let head = "HTTP/1.1 \(http.statusCode) OK\r\nContent-Type: \(ct)\r\nContent-Length: \(data.count)\r\nConnection: close\r\n\r\n"
+            var out = Data(head.utf8)
+            out.append(data)
+            conn.send(content: out, completion: .contentProcessed { _ in conn.cancel() })
+        }.resume()
     }
 }
