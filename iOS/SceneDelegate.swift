@@ -1957,6 +1957,19 @@ struct SubPlayerScreen: View {
     }
 }
 
+enum SubOrientation {
+    static func set(_ o: UIInterfaceOrientation) {
+        if #available(iOS 16.0, *) {
+            if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
+                let m: UIInterfaceOrientationMask = o == .portrait ? .portrait : .landscapeRight
+                scene.requestGeometryUpdate(.iOS(interfaceOrientations: m), errorHandler: nil)
+            }
+        } else {
+            UIDevice.current.setValue(o.rawValue, forKey: "orientation")
+            UIViewController.attemptRotationToDeviceOrientation()
+        }
+    }
+}
 enum SubDoH {
     static func resolve(_ host: String) -> [String] {
         let servers = ["https://doh.pub/dns-query?name=\(host)&type=A", "https://dns.alidns.com/resolve?name=\(host)&type=A"]
