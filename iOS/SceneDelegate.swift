@@ -162,6 +162,8 @@ struct SubSource: Codable, Identifiable, Equatable {
     var sourceComment: String
     var rawJSON: String
     var enabled: Bool
+    var pinned: Bool? = nil
+    var note: String? = nil
 
     var id: String { sourceUrl }
 
@@ -234,6 +236,21 @@ final class SubStore: ObservableObject {
 
     func remove(at offsets: IndexSet) {
         for i in offsets.sorted(by: >) where i < sources.count { sources.remove(at: i) }
+        save()
+    }
+
+    func togglePin(_ s: SubSource) {
+        guard let i = sources.firstIndex(where: { $0.sourceUrl == s.sourceUrl }) else { return }
+        sources[i].pinned = !(sources[i].pinned ?? false)
+        let on = sources[i].pinned ?? false
+        let item = sources.remove(at: i)
+        if on { sources.insert(item, at: 0) } else { sources.append(item) }
+        save()
+    }
+
+    func setNote(_ s: SubSource, _ note: String) {
+        guard let i = sources.firstIndex(where: { $0.sourceUrl == s.sourceUrl }) else { return }
+        sources[i].note = note
         save()
     }
 }
@@ -1053,6 +1070,8 @@ final class SubParser {
 struct SubscriptionRootView: View {
     @ObservedObject var store = SubStore.shared
     @State private var showImport = false
+    @State private var noteTarget: SubSource?
+    @State private var noteText = ""
 
     var body: some View {
         NavigationView {
@@ -1067,11 +1086,38 @@ struct SubscriptionRootView: View {
                                 .frame(width: 40, height: 40)
                                 .cornerRadius(8)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(s.sourceName).lineLimit(1)
-                                if !s.sourceGroup.isEmpty {
+                                HStack(spacing: 4) {
+                                    if (s.pinned ?? false) {
+                                        Image(systemName: "arrow.up").font(.caption2).foregroundColor(.orange)
+                                    }
+                                    Text(s.sourceName).lineLimit(1)
+                                }
+                                if let nt = s.note, !nt.isEmpty {
+                                    Text(nt).font(.caption).foregroundColor(.secondary).lineLimit(1)
+                                } else if !s.sourceGroup.isEmpty {
                                     Text(s.sourceGroup).font(.caption).foregroundColor(.secondary)
                                 }
                             }
+                        }
+                    }
+                    .contextMenu {
+                        Button {
+                            store.togglePin(s)
+                        } label: {
+                            Label((s.pinned ?? false) ? "取消置顶" : "置顶", systemImage: "arrow.up")
+                        }
+                        Button {
+                            noteText = s.note ?? ""
+                            noteTarget = s
+                        } label: {
+                            Label("备注", systemImage: "square.and.pencil")
+                        }
+                        Button(role: .destructive) {
+                            if let i = store.sources.firstIndex(where: { $0.sourceUrl == s.sourceUrl }) {
+                                store.remove(at: IndexSet(integer: i))
+                            }
+                        } label: {
+                            Label("卸载", systemImage: "trash")
                         }
                     }
                 }
@@ -1085,6 +1131,23 @@ struct SubscriptionRootView: View {
                 }
             }
             .sheet(isPresented: $showImport) { SubImportView() }
+            .sheet(item: $noteTarget) { t in
+                VStack(spacing: 16) {
+                    Text("备注").font(.headline)
+                    TextField("给这个源写个备注", text: $noteText)
+                        .textFieldStyle(.roundedBorder)
+                        .padding(.horizontal)
+                    HStack(spacing: 12) {
+                        Button("取消") { noteTarget = nil }
+                        Button("保存") {
+                            store.setNote(t, noteText)
+                            noteTarget = nil
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                }
+                .padding(.vertical, 24)
+            }
         }
         .navigationViewStyle(.stack)
     }
@@ -1528,6 +1591,9 @@ final class SubPlayerModel: NSObject, ObservableObject, WKScriptMessageHandler, 
     @Published var webView: WKWebView?
     @Published var ready = false
     @Published var isVertical = false
+    @Published var buffered: Double = 0
+    @Published var buffering = false
+    @Published var speedText = ""
 
     private var timeObserver: Any?
     private var boostOn = false
@@ -1537,6 +1603,10 @@ final class SubPlayerModel: NSObject, ObservableObject, WKScriptMessageHandler, 
     private var timeoutWork: DispatchWorkItem?
     private var statusObs: NSKeyValueObservation?
     private var relay: SubRelayServer?
+    private var keepObs: NSKeyValueObservation?
+    private var speedTimer: Timer?
+    private var lastRelayBytes = 0
+    private var lastSpeedTime = Date()
     private var resolvedIPs: [String] = []
     private var originalHost = ""
     private var originalPath = ""
@@ -1552,6 +1622,10 @@ final class SubPlayerModel: NSObject, ObservableObject, WKScriptMessageHandler, 
             let s = t.seconds
             if s.isFinite && s >= 0 { self.position = s }
             if let d = self.player.currentItem?.duration.seconds, d.isFinite && d > 0 { self.duration = d }
+            if let rs = self.player.currentItem?.loadedTimeRanges, let tr = rs.last?.timeRangeValue {
+                let end = tr.start.seconds + tr.duration.seconds
+                if end.isFinite && end >= 0 { self.buffered = end }
+            }
         }
         endObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime, object: nil, queue: .main
@@ -1577,8 +1651,14 @@ final class SubPlayerModel: NSObject, ObservableObject, WKScriptMessageHandler, 
         boostOn = false
         ready = false
         isVertical = false
+        buffered = 0
+        buffering = false
         relay?.stop()
         relay = nil
+        speedTimer?.invalidate()
+        speedTimer = nil
+        keepObs?.invalidate()
+        keepObs = nil
         resolvedIPs = []
         originalHost = ""
         originalPath = ""
@@ -1639,12 +1719,52 @@ final class SubPlayerModel: NSObject, ObservableObject, WKScriptMessageHandler, 
     }
 
     private func startItem(_ u: URL, hdrs: [String: String]) {
+        resolveQuality(u, hdrs: hdrs) { [weak self] finalURL in
+            self?.attachItem(finalURL, hdrs: hdrs)
+        }
+    }
+
+    private func resolveQuality(_ u: URL, hdrs: [String: String], _ done: @escaping (URL) -> Void) {
+        guard u.absoluteString.lowercased().contains(".m3u8") else { done(u); return }
+        var req = URLRequest(url: u, timeoutInterval: 10)
+        for (k, v) in hdrs { req.setValue(v, forHTTPHeaderField: k) }
+        URLSession.shared.dataTask(with: req) { data, _, _ in
+            var out = u
+            if let d = data, let t = String(data: d, encoding: .utf8), t.contains("#EXT-X-STREAM-INF") {
+                var bestBW = -1
+                let lines = t.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                for i in 0..<lines.count where lines[i].hasPrefix("#EXT-X-STREAM-INF") {
+                    let line = lines[i]
+                    var bw = 0
+                    if let r = line.range(of: "BANDWIDTH=") {
+                        bw = Int(line[r.upperBound...].prefix(while: { $0.isNumber })) ?? 0
+                    }
+                    var j = i + 1
+                    while j < lines.count && lines[j].isEmpty { j += 1 }
+                    if j < lines.count && !lines[j].hasPrefix("#") && bw > bestBW {
+                        if let nu = URL(string: lines[j], relativeTo: u) { bestBW = bw; out = nu }
+                    }
+                }
+            }
+            DispatchQueue.main.async { done(out) }
+        }.resume()
+    }
+
+    private func attachItem(_ u: URL, hdrs: [String: String]) {
         let opts: [String: Any] = ["AVURLAssetHTTPHeaderFieldsKey": hdrs]
         let item = AVPlayerItem(asset: AVURLAsset(url: u, options: opts))
         player.replaceCurrentItem(with: item)
         playing = false
         ready = false
+        buffering = false
+        buffered = 0
         message = ""
+        keepObs = item.observe(\.isPlaybackLikelyToKeepUp, options: [.new]) { [weak self] it, _ in
+            DispatchQueue.main.async {
+                guard let self = self, self.ready else { return }
+                self.buffering = !it.isPlaybackLikelyToKeepUp
+            }
+        }
         statusObs = item.observe(\.status, options: [.new]) { [weak self] it, _ in
             DispatchQueue.main.async {
                 guard let self = self else { return }
@@ -1668,6 +1788,21 @@ final class SubPlayerModel: NSObject, ObservableObject, WKScriptMessageHandler, 
         guard relay == nil, !resolvedIPs.isEmpty else { return }
         let r = SubRelayServer()
         relay = r
+        lastRelayBytes = 0
+        lastSpeedTime = Date()
+        speedTimer?.invalidate()
+        speedTimer = Timer.scheduledTimer(withTimeInterval: 0.8, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            let t = self.relay?.totalBytes() ?? 0
+            let now = Date()
+            let dt = now.timeIntervalSince(self.lastSpeedTime)
+            if dt > 0 && t > self.lastRelayBytes {
+                let kbps = Double(t - self.lastRelayBytes) / dt / 1024.0
+                self.speedText = String(format: "%.0f KB/s", kbps)
+                self.lastRelayBytes = t
+                self.lastSpeedTime = now
+            }
+        }
         r.start(host: originalHost, ips: resolvedIPs, headers: headers, { [weak self] port in
             guard let self = self else { return }
             if let u = URL(string: "http://127.0.0.1:\(port)/h/\(self.originalHost)\(self.originalPath)") {
@@ -1848,6 +1983,10 @@ final class SubPlayerModel: NSObject, ObservableObject, WKScriptMessageHandler, 
         timeoutWork = nil
         statusObs?.invalidate()
         statusObs = nil
+        keepObs?.invalidate()
+        keepObs = nil
+        speedTimer?.invalidate()
+        speedTimer = nil
         player.pause()
         player.replaceCurrentItem(with: nil)
         relay?.stop()
@@ -1939,13 +2078,19 @@ struct SubPlayerScreen: View {
             ZStack {
                 Color.black.ignoresSafeArea()
                 videoArea(geo)
-                if !model.ready {
-                    SubLoadingGradient()
-                } else if showControls {
+                if showControls {
                     VStack(spacing: 0) {
                         topBar
                         Spacer()
                         bottomBar
+                    }
+                }
+                if !model.ready || model.buffering {
+                    VStack(spacing: 6) {
+                        if !model.speedText.isEmpty {
+                            Text(model.speedText).font(.caption).foregroundColor(.white.opacity(0.8))
+                        }
+                        Text(model.ready ? "正在缓冲…" : "正在加载视频…").font(.footnote).foregroundColor(.white.opacity(0.85))
                     }
                 }
                 if model.ready { centerButton }
@@ -2040,12 +2185,31 @@ struct SubPlayerScreen: View {
 
     private var bottomBar: some View {
         VStack(spacing: 6) {
-            Slider(value: Binding(get: { dragging ? dragValue : min(max(model.position, 0), max(model.duration, 0.1)) }, set: { dragValue = $0 }),
-                   in: 0...max(model.duration, 0.1),
-                   onEditingChanged: { editing in
-                       dragging = editing
-                       if !editing { model.seek(dragValue) }
-                   })
+            GeometryReader { g in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.white.opacity(0.22))
+                    Capsule().fill(Color.green.opacity(0.5))
+                        .frame(width: g.size.width * ratio(model.buffered, model.duration))
+                    Capsule().fill(Color.red.opacity(0.95))
+                        .frame(width: g.size.width * ratio(dragging ? dragValue : model.position, model.duration))
+                }
+                .frame(height: 5)
+                .frame(maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { v in
+                            dragging = true
+                            let r = max(0, min(1, v.location.x / max(g.size.width, 1)))
+                            dragValue = r * max(model.duration, 0.1)
+                        }
+                        .onEnded { _ in
+                            dragging = false
+                            model.seek(dragValue)
+                        }
+                )
+            }
+            .frame(height: 22)
             HStack {
                 Text(SubTime.fmt(dragging ? dragValue : model.position)).font(.caption).foregroundColor(.white)
                 Spacer()
@@ -2069,6 +2233,11 @@ struct SubPlayerScreen: View {
         }
         .opacity((!showControls && model.playing) ? 0 : 1)
         .allowsHitTesting(showControls || !model.playing)
+    }
+
+    private func ratio(_ t: Double, _ d: Double) -> CGFloat {
+        guard d > 0, t > 0 else { return 0 }
+        return CGFloat(min(max(t / d, 0), 1))
     }
 
     private func close() {
@@ -2188,6 +2357,14 @@ final class SubSourceCache {
 final class SubRelayServer {
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "sub.relay")
+    private let byteLock = NSLock()
+    private var bytes = 0
+
+    func totalBytes() -> Int {
+        byteLock.lock()
+        defer { byteLock.unlock() }
+        return bytes
+    }
     private var host = ""
     private var ips: [String] = []
     private var headers: [String: String] = [:]
@@ -2243,6 +2420,9 @@ final class SubRelayServer {
                 self.fetch(host: host, path: path, conn: conn)
                 return
             }
+            self.byteLock.lock()
+            self.bytes += data.count
+            self.byteLock.unlock()
             let ct = http.value(forHTTPHeaderField: "Content-Type") ?? "application/octet-stream"
             let head = "HTTP/1.1 \(http.statusCode) OK\r\nContent-Type: \(ct)\r\nContent-Length: \(data.count)\r\nConnection: close\r\n\r\n"
             var out = Data(head.utf8)
