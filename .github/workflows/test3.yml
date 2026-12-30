@@ -1,0 +1,11 @@
+﻿name: t3
+on:
+  workflow_dispatch:
+jobs:
+  t:
+    strategy:
+      matrix:
+        os: [macos-13, macos-15, macos-15-intel, macos-26]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - run: sw_vers; xcodebuild -version; echo ok
