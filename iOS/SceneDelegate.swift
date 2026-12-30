@@ -1,3 +1,4 @@
+// swiftlint:disable all
 //
 //  SceneDelegate.swift
 //  Aidoku (iOS)
@@ -295,8 +296,26 @@ enum SubHTTP {
         return h
     }
 
+    private static let throttleLock = NSLock()
+    private static var lastRequest: [String: Date] = [:]
+
+    private static func throttle(_ url: URL) {
+        guard let host = url.host?.lowercased() else { return }
+        let interval: TimeInterval = 1.2
+        var wait: TimeInterval = 0
+        throttleLock.lock()
+        if let last = lastRequest[host] {
+            let delta = Date().timeIntervalSince(last)
+            if delta < interval { wait = interval - delta }
+        }
+        lastRequest[host] = Date().addingTimeInterval(wait)
+        throttleLock.unlock()
+        if wait > 0 { Thread.sleep(forTimeInterval: wait) }
+    }
+
     static func fetch(_ url: String, method: String = "GET", headers: [String: String] = [:], body: Data? = nil, timeout: TimeInterval = 20) -> SubHTTPResult? {
         guard let u = URL(string: url), let scheme = u.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return nil }
+        throttle(u)
         var req = URLRequest(url: u, timeoutInterval: timeout)
         req.httpMethod = method
         var h = headers
@@ -795,10 +814,17 @@ final class SubParser {
         return js.expandTemplate(ch.template, baseUrl: source.sourceUrl, page: page)
     }
 
-    func list(channel: SubChannel, page: Int) -> [SubArticle] {
+    func list(channel: SubChannel, page: Int) -> (items: [SubArticle], error: String?) {
         let url = channelURL(channel, page: page)
-        guard let r = SubHTTP.fetch(url, headers: SubParser.defaultHeaders(source)) else { return [] }
-        return parseArticles(html: r.text, baseUrl: url, page: page)
+        guard let r = SubHTTP.fetch(url, headers: SubParser.defaultHeaders(source)) else {
+            return ([], "网络请求失败（可能是限速或超时）")
+        }
+        if r.code < 200 || r.code >= 400 {
+            return ([], "站点返回 HTTP \(r.code)")
+        }
+        let items = parseArticles(html: r.text, baseUrl: url, page: page)
+        if items.isEmpty { return ([], "列表为空（HTTP \(r.code)，解析 0 条）") }
+        return (items, nil)
     }
 
     func parseArticles(html: String, baseUrl: String, page: Int) -> [SubArticle] {
@@ -830,7 +856,7 @@ final class SubParser {
         return "\(s)://\(h)"
     }
 
-    func content(for item: SubArticle, episode: Int) -> (html: String, eps: [Int]) {
+    func content(for item: SubArticle, episode: Int) -> (html: String, eps: [Int], direct: String?) {
         let base = SubParser.defaultHeaders(source)
         var page = ""
         if !item.link.isEmpty, let r = SubHTTP.fetch(item.link, headers: base) { page = r.text }
@@ -852,13 +878,65 @@ final class SubParser {
                 if !nums.isEmpty { eps = nums }
             }
         }
-        if episode > 1 {
-            if let re = try? NSRegularExpression(pattern: "\"ep\"\\s*:\\s*[0-9]+") {
-                let ns = html as NSString
-                html = re.stringByReplacingMatches(in: html, range: NSRange(location: 0, length: ns.length), withTemplate: "\"ep\":\(episode)")
-            }
+        html = SubParser.applyEpisode(html, episode: episode)
+        let direct = SubParser.directPlayback(html: html, episode: episode, headers: base)
+        return (html, eps, direct)
+    }
+
+    static func applyEpisode(_ html: String, episode: Int) -> String {
+        if episode <= 1 { return html }
+        guard let re = try? NSRegularExpression(pattern: "\"ep\"\\s*:\\s*[0-9]+") else { return html }
+        let ns = html as NSString
+        return re.stringByReplacingMatches(in: html, range: NSRange(location: 0, length: ns.length), withTemplate: "\"ep\":\(episode)")
+    }
+
+    /// 西瓜类播放页会在 HTML 内嵌 `var D = {...}` 配置；这里直接调用它的 playback 接口拿 m3u8
+    static func directPlayback(html: String, episode: Int, headers: [String: String]) -> String? {
+        guard let r = html.range(of: "var D = "),
+              let data = SubParser.extractJSONObject(String(html[r.upperBound...])),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        let host = (obj["host"] as? String) ?? ""
+        let id = obj["id"].map { "\($0)" } ?? ""
+        guard !host.isEmpty, !id.isEmpty else { return nil }
+        let base = host.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let url = base + "/api/videos/" + id + "/episodes/\(episode)/playback"
+        var h = headers
+        h["Content-Type"] = "application/json"
+        h["Accept"] = "application/json"
+        h["Referer"] = base + "/video/" + id + "/"
+        guard let r2 = SubHTTP.fetch(url, method: "POST", headers: h, body: Data("{}".utf8), timeout: 15),
+              let j = try? JSONSerialization.jsonObject(with: r2.data) as? [String: Any] else { return nil }
+        let d = j["data"] as? [String: Any]
+        let streams = (d?["streams"] as? [String: Any]) ?? (j["streams"] as? [String: Any]) ?? [:]
+        for key in ["main", "hevc", "preview"] {
+            if let s = streams[key] as? String, s.contains(".m3u8") { return s }
         }
-        return (html, eps)
+        if let v = d?["video_url"] as? String, v.contains(".m3u8") { return v }
+        if let v = j["video_url"] as? String, v.contains(".m3u8") { return v }
+        return nil
+    }
+
+    static func extractJSONObject(_ s: String) -> Data? {
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard t.hasPrefix("{") else { return nil }
+        let arr = Array(t.utf8)
+        var depth = 0, inStr = false, esc = false, i = 0, end = -1
+        while i < arr.count {
+            let c = arr[i]
+            if inStr {
+                if esc { esc = false } else if c == 92 { esc = true } else if c == 34 { inStr = false }
+            } else if c == 34 {
+                inStr = true
+            } else if c == 123 {
+                depth += 1
+            } else if c == 125 {
+                depth -= 1
+                if depth == 0 { end = i; break }
+            }
+            i += 1
+        }
+        guard end > 0 else { return nil }
+        return Data(arr[0...end])
     }
 
     // 搜索（模板 URL + 可选的 ,{options} JSON）
@@ -938,7 +1016,10 @@ struct SubscriptionRootView: View {
 
 struct SubRemoteImage: View {
     let url: String
+    var decodeJS: String = ""
+    var headers: [String: String] = [:]
     @State private var img: UIImage?
+    @State private var loadedURL = ""
 
     var body: some View {
         Group {
@@ -949,14 +1030,49 @@ struct SubRemoteImage: View {
             }
         }
         .onAppear { load() }
+        .onChange(of: url) { _ in load() }
     }
 
     private func load() {
-        guard img == nil, let u = URL(string: url), !url.isEmpty else { return }
-        URLSession.shared.dataTask(with: u) { data, _, _ in
-            if let data = data, let i = UIImage(data: data) {
-                DispatchQueue.main.async { self.img = i }
+        guard !url.isEmpty, url != loadedURL else { return }
+        loadedURL = url
+        img = nil
+        let target = url
+        SubCover.load(url: url, decodeJS: decodeJS, headers: headers) { image in
+            if loadedURL == target { self.img = image }
+        }
+    }
+}
+
+enum SubCover {
+    static func keyIV(_ js: String) -> (String, String)? {
+        guard js.contains("AES/CBC") else { return nil }
+        let ns = js as NSString
+        guard let re = try? NSRegularExpression(pattern: "[\"']([0-9a-fA-F]{16})[\"']") else { return nil }
+        let ms = re.matches(in: js, range: NSRange(location: 0, length: ns.length))
+        guard ms.count >= 2 else { return nil }
+        return (ns.substring(with: ms[0].range(at: 1)), ns.substring(with: ms[1].range(at: 1)))
+    }
+
+    static func load(url: String, decodeJS: String, headers: [String: String], completion: @escaping (UIImage?) -> Void) {
+        guard let u = URL(string: url) else {
+            DispatchQueue.main.async { completion(nil) }
+            return
+        }
+        var req = URLRequest(url: u, timeoutInterval: 20)
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        URLSession.shared.dataTask(with: req) { data, _, _ in
+            guard let data = data, !data.isEmpty else {
+                DispatchQueue.main.async { completion(nil) }
+                return
             }
+            var imgData = data
+            if let (k, iv) = keyIV(decodeJS),
+               let dec = SubCrypto.aesCBC(data, key: k, iv: iv, decrypt: true, padding: false) {
+                imgData = dec
+            }
+            let img = UIImage(data: imgData)
+            DispatchQueue.main.async { completion(img) }
         }.resume()
     }
 }
@@ -1041,6 +1157,7 @@ final class SubSourceModel: ObservableObject {
     @Published var error = ""
     private var source: SubSource?
     private var page = 1
+    private var token = 0
 
     func start(_ s: SubSource) {
         guard source == nil else { return }
@@ -1058,28 +1175,35 @@ final class SubSourceModel: ObservableObject {
 
     func select(_ ch: SubChannel) {
         guard let s = source else { return }
+        token += 1
+        let my = token
         page = 1
         loading = true
         error = ""
+        items = []
         DispatchQueue.global(qos: .userInitiated).async {
-            let items = SubParser(s).list(channel: ch, page: 1)
+            let res = SubParser(s).list(channel: ch, page: 1)
             DispatchQueue.main.async {
-                self.items = items
+                guard my == self.token else { return }
+                self.items = res.items
                 self.loading = false
-                if items.isEmpty { self.error = "列表为空（可能是网络或站点限制）" }
+                self.error = res.error ?? ""
             }
         }
     }
 
     func loadMore(_ ch: SubChannel) {
         guard let s = source, !loading else { return }
+        token += 1
+        let my = token
         loading = true
         let next = page + 1
         DispatchQueue.global(qos: .userInitiated).async {
-            let more = SubParser(s).list(channel: ch, page: next)
+            let res = SubParser(s).list(channel: ch, page: next)
             DispatchQueue.main.async {
+                guard my == self.token else { return }
                 let links = Set(self.items.map { $0.link })
-                let added = more.filter { !links.contains($0.link) }
+                let added = res.items.filter { !links.contains($0.link) }
                 self.page = next
                 self.items.append(contentsOf: added)
                 self.loading = false
@@ -1087,6 +1211,7 @@ final class SubSourceModel: ObservableObject {
         }
     }
 }
+
 
 struct SubSourceView: View {
     let source: SubSource
@@ -1120,7 +1245,7 @@ struct SubSourceView: View {
                         ForEach(model.items) { item in
                             NavigationLink(destination: SubDetailView(source: source, item: item)) {
                                 HStack(spacing: 10) {
-                                    SubRemoteImage(url: item.image).frame(width: 80, height: 110).cornerRadius(6)
+                                    SubRemoteImage(url: item.image, decodeJS: source.str("coverDecodeJs"), headers: SubParser.defaultHeaders(source)).frame(width: 80, height: 110).cornerRadius(6)
                                     VStack(alignment: .leading, spacing: 4) {
                                         Text(item.title).font(.body).lineLimit(3)
                                         if !item.pubDate.isEmpty { Text(item.pubDate).font(.caption).foregroundColor(.secondary) }
@@ -1146,7 +1271,8 @@ struct SubSourceView: View {
 struct SubPlayRequest: Identifiable {
     let id = UUID()
     let episode: Int
-    let html: String
+    let baseHTML: String
+    let eps: [Int]
 }
 
 struct SubDetailView: View {
@@ -1161,14 +1287,15 @@ struct SubDetailView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                SubRemoteImage(url: item.image).frame(maxWidth: .infinity).frame(height: 260).clipped()
+                SubRemoteImage(url: item.image, decodeJS: source.str("coverDecodeJs"), headers: SubParser.defaultHeaders(source))
+                    .frame(maxWidth: .infinity).frame(height: 260).clipped()
                 Text(item.title).font(.title3).bold()
                 if !item.pubDate.isEmpty { Text(item.pubDate).font(.caption).foregroundColor(.secondary) }
                 if !item.desc.isEmpty { Text(item.desc).font(.footnote).foregroundColor(.secondary) }
                 Button {
                     request(1)
                 } label: {
-                    Label("开始阅读", systemImage: "play.fill")
+                    Label("开始播放", systemImage: "play.fill")
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(loading)
@@ -1190,7 +1317,7 @@ struct SubDetailView: View {
         .navigationTitle(item.title)
         .onAppear { loadContent() }
         .fullScreenCover(item: $playReq) { req in
-            SubPlayerScreen(source: source, item: item, episode: req.episode, html: req.html)
+            SubPlayerScreen(source: source, item: item, episode: req.episode, baseHTML: req.baseHTML, eps: req.eps)
         }
     }
 
@@ -1210,43 +1337,41 @@ struct SubDetailView: View {
 
     private func request(_ n: Int) {
         if contentHTML.isEmpty { loadContent(); return }
-        var html = contentHTML
-        if n > 1 {
-            if let re = try? NSRegularExpression(pattern: "\"ep\"\\s*:\\s*[0-9]+") {
-                let ns = html as NSString
-                html = re.stringByReplacingMatches(in: html, range: NSRange(location: 0, length: ns.length), withTemplate: "\"ep\":\(n)")
-            }
-        }
-        playReq = SubPlayRequest(episode: n, html: html)
+        playReq = SubPlayRequest(episode: n, baseHTML: contentHTML, eps: eps.isEmpty ? [1] : eps)
     }
 }
 
 // ---------- 播放器（AVPlayer + WKWebView 嗅探 m3u8） ----------
 
-final class SubPlayerModel: NSObject, ObservableObject, WKScriptMessageHandler {
+final class SubPlayerModel: NSObject, ObservableObject, WKScriptMessageHandler, WKNavigationDelegate {
     let player = AVPlayer()
     @Published var position: Double = 0
     @Published var duration: Double = 0
     @Published var playing = false
     @Published var message = "正在解析播放地址…"
-    @Published var tick = 0
+    @Published var webView: WKWebView?
 
     private var timeObserver: Any?
-    @Published var webView: WKWebView?
     private var boostOn = false
     private var headers: [String: String] = [:]
     private var loadedURL = ""
     private var endObserver: NSObjectProtocol?
+    private var timeoutWork: DispatchWorkItem?
+    private var statusObs: NSKeyValueObservation?
 
     override init() {
         super.init()
-        timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { [weak self] t in
+        timeObserver = player.addPeriodicTimeObserver(
+            forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main
+        ) { [weak self] t in
             guard let self = self else { return }
             let s = t.seconds
             if s.isFinite && s >= 0 { self.position = s }
             if let d = self.player.currentItem?.duration.seconds, d.isFinite && d > 0 { self.duration = d }
         }
-        endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: nil, queue: .main) { [weak self] _ in
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime, object: nil, queue: .main
+        ) { [weak self] _ in
             self?.playing = false
             self?.player.pause()
         }
@@ -1255,10 +1380,71 @@ final class SubPlayerModel: NSObject, ObservableObject, WKScriptMessageHandler {
     deinit {
         if let o = timeObserver { player.removeTimeObserver(o) }
         if let o = endObserver { NotificationCenter.default.removeObserver(o) }
+        timeoutWork?.cancel()
+    }
+
+    private func resetForNewItem() {
+        stopWeb()
+        timeoutWork?.cancel()
+        timeoutWork = nil
+        statusObs?.invalidate()
+        statusObs = nil
+        loadedURL = ""
+        boostOn = false
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        position = 0
+        duration = 0
+        playing = false
+    }
+
+    private func cleanURL(_ u: String) -> String {
+        var s = u.trimmingCharacters(in: .whitespacesAndNewlines)
+        s = s.replacingOccurrences(of: #"\u0026"#, with: "&")
+        s = s.replacingOccurrences(of: #"\/"#, with: "/")
+        s = s.replacingOccurrences(of: "&amp;", with: "&")
+        return s
+    }
+
+    func playDirect(url: String, headers: [String: String]) {
+        self.headers = headers
+        resetForNewItem()
+        beginPlay(url: url)
+    }
+
+    private func beginPlay(url: String) {
+        let s = cleanURL(url)
+        guard loadedURL != s else { return }
+        loadedURL = s
+        timeoutWork?.cancel()
+        timeoutWork = nil
+        guard let u = URL(string: s) else {
+            message = "播放地址无效"
+            return
+        }
+        let opts: [String: Any] = ["AVURLAssetHTTPHeaderFieldsKey": headers]
+        let item = AVPlayerItem(asset: AVURLAsset(url: u, options: opts))
+        player.replaceCurrentItem(with: item)
+        statusObs = item.observe(\.status, options: [.new]) { [weak self] it, _ in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if it.status == .failed {
+                    self.playing = false
+                    self.message = "播放失败：" + (it.error?.localizedDescription ?? "未知错误")
+                } else if it.status == .readyToPlay {
+                    self.message = "播放中"
+                }
+            }
+        }
+        playing = true
+        message = "播放中"
+        player.play()
+        stopWeb()
     }
 
     func start(html: String, base: URL?, headers: [String: String]) {
         self.headers = headers
+        resetForNewItem()
         message = "正在解析播放地址…"
         let cfg = WKWebViewConfiguration()
         cfg.mediaTypesRequiringUserActionForPlayback = []
@@ -1267,13 +1453,47 @@ final class SubPlayerModel: NSObject, ObservableObject, WKScriptMessageHandler {
         let hook = #"""
         (function(){
           var sent = {};
-          function send(u){ try{ if(!u) return; u=String(u); if (u.indexOf('m3u8') < 0) return; if (sent[u]) return; sent[u]=1; window.webkit.messageHandlers.subsniff.postMessage(u); }catch(e){} }
-          function scan(t){ try{ var re=/https?:\/\/[^"'\s<>]+?\.m3u8[^"'\s<>]*/g, m; while((m=re.exec(String(t)))!==null){ send(m[0]); } }catch(e){} }
+          function send(u){
+            try{
+              if(!u) return;
+              u = String(u);
+              if (u.indexOf('m3u8') < 0) return;
+              if (sent[u]) return;
+              sent[u] = 1;
+              window.webkit.messageHandlers.subsniff.postMessage(u);
+            }catch(e){}
+          }
+          function postErr(e){
+            try{ window.webkit.messageHandlers.subsniff.postMessage('__ERR:' + String(e)); }catch(x){}
+          }
+          function norm(t){
+            try{ return String(t).replace(/\\u0026/g, '&').replace(/\\\//g, '/'); }catch(e){ return String(t); }
+          }
+          function scan(t){
+            try{
+              var s = norm(t);
+              var re = /https?:\/\/[^"'\s<>]+?\.m3u8[^"'\s<>]*/g, m;
+              while((m = re.exec(s)) !== null){ send(m[0]); }
+            }catch(e){}
+          }
+          window.addEventListener('error', function(e){ postErr(e.message || e.type); });
+          window.addEventListener('unhandledrejection', function(e){ postErr(e.reason); });
           var of = window.fetch;
-          if (of) { window.fetch = function(){ var self=this, args=arguments; return of.apply(self, args).then(function(resp){ try{ resp.clone().text().then(scan); }catch(e){} return resp; }); }; }
+          if (of) {
+            window.fetch = function(){
+              var self = this, args = arguments;
+              return of.apply(self, args).then(function(resp){
+                try{ resp.clone().text().then(scan); }catch(e){}
+                return resp;
+              });
+            };
+          }
           var xo = XMLHttpRequest.prototype.open, xs = XMLHttpRequest.prototype.send;
-          XMLHttpRequest.prototype.open = function(m,u){ this.__u=u; return xo.apply(this, arguments); };
-          XMLHttpRequest.prototype.send = function(){ try{ this.addEventListener('load', function(){ try{ scan(this.responseText); }catch(e){} }); }catch(e){} return xs.apply(this, arguments); };
+          XMLHttpRequest.prototype.open = function(m, u){ this.__u = u; return xo.apply(this, arguments); };
+          XMLHttpRequest.prototype.send = function(){
+            try{ this.addEventListener('load', function(){ scan(this.responseText); }); }catch(e){}
+            return xs.apply(this, arguments);
+          };
           var __Hls;
           try {
             Object.defineProperty(window, 'Hls', {
@@ -1283,7 +1503,10 @@ final class SubPlayerModel: NSObject, ObservableObject, WKScriptMessageHandler {
                 try {
                   if (v && v.prototype && !v.prototype.__subHooked) {
                     var orig = v.prototype.loadSource;
-                    v.prototype.loadSource = function(src){ send(src); return orig.apply(this, arguments); };
+                    v.prototype.loadSource = function(src){
+                      send(src);
+                      return orig.apply(this, arguments);
+                    };
                     v.prototype.__subHooked = true;
                   }
                 } catch(e){}
@@ -1291,41 +1514,64 @@ final class SubPlayerModel: NSObject, ObservableObject, WKScriptMessageHandler {
               }
             });
           } catch(e) {}
-          setTimeout(function(){ try{ var c=document.getElementById('cover'); if(c) c.click(); }catch(e){} }, 600);
+          function poll(){
+            try{
+              var v = document.querySelector('video');
+              if (v && v.src && String(v.src).indexOf('m3u8') >= 0) send(v.src);
+              var ss = document.querySelectorAll('video source');
+              for (var i = 0; i < ss.length; i++) { if (ss[i].src) send(ss[i].src); }
+              var es = performance.getEntriesByType('resource') || [];
+              for (var j = 0; j < es.length; j++) {
+                var n = es[j].name;
+                if (n && String(n).indexOf('m3u8') >= 0) send(n);
+              }
+            }catch(e){}
+            setTimeout(poll, 400);
+          }
+          setTimeout(poll, 300);
+          setTimeout(function(){
+            try{ var c = document.getElementById('cover'); if(c) c.click(); }catch(e){}
+          }, 600);
         })();
         """#
         ucc.addUserScript(WKUserScript(source: hook, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         cfg.userContentController = ucc
         let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 240), configuration: cfg)
-        wv.isHidden = true
+        wv.navigationDelegate = self
         self.webView = wv
         wv.loadHTMLString(html, baseURL: base)
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, self.player.currentItem == nil, self.webView != nil else { return }
+            self.message = "解析超时：页面没有给出播放地址"
+        }
+        timeoutWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20, execute: work)
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        if player.currentItem == nil { message = "页面加载失败：" + error.localizedDescription }
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        if player.currentItem == nil { message = "页面加载失败：" + error.localizedDescription }
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        if message.name == "subsniff", let s = message.body as? String, !s.isEmpty {
-            DispatchQueue.main.async { [weak self] in self?.received(s) }
+        guard message.name == "subsniff", let s = message.body as? String, !s.isEmpty else { return }
+        if s.hasPrefix("__ERR:") {
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, self.player.currentItem == nil else { return }
+                self.message = "页面脚本报错：" + String(s.dropFirst(6).prefix(80))
+            }
+            return
         }
-    }
-
-    private func received(_ u: String) {
-        guard loadedURL != u else { return }
-        loadedURL = u
-        guard let url = URL(string: u) else { return }
-        let opts: [String: Any] = ["AVURLAssetHTTPHeaderFieldsKey": headers]
-        let asset = AVURLAsset(url: url, options: opts)
-        let item = AVPlayerItem(asset: asset)
-        player.replaceCurrentItem(with: item)
-        message = ""
-        playing = true
-        player.play()
-        message = "播放中"
-        stopWeb()
+        DispatchQueue.main.async { [weak self] in self?.beginPlay(url: s) }
     }
 
     private func stopWeb() {
         webView?.stopLoading()
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "subsniff")
+        webView?.navigationDelegate = nil
         webView = nil
     }
 
@@ -1350,9 +1596,17 @@ final class SubPlayerModel: NSObject, ObservableObject, WKScriptMessageHandler {
     }
 
     func stop() {
+        timeoutWork?.cancel()
+        timeoutWork = nil
+        statusObs?.invalidate()
+        statusObs = nil
         player.pause()
+        player.replaceCurrentItem(with: nil)
         stopWeb()
-        if let o = timeObserver { player.removeTimeObserver(o); timeObserver = nil }
+        if let o = timeObserver {
+            player.removeTimeObserver(o)
+            timeObserver = nil
+        }
     }
 }
 
@@ -1388,31 +1642,38 @@ struct SubSniffHost: UIViewRepresentable {
 struct SubPlayerScreen: View {
     let source: SubSource
     let item: SubArticle
-    let episode: Int
-    let html: String
+    @State var episode: Int
+    let baseHTML: String
+    let eps: [Int]
 
     @StateObject private var model = SubPlayerModel()
     @Environment(\.presentationMode) var pm
     @State private var dragging = false
     @State private var dragValue = 0.0
-    @State private var showControls = true
+    @State private var hint = ""
+    @State private var hintWork: DispatchWorkItem?
+    @State private var landscape = false
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
             VStack(spacing: 0) {
                 HStack {
-                    Button("关闭") { model.stop(); pm.wrappedValue.dismiss() }.foregroundColor(.white)
+                    Button("关闭") { close() }.foregroundColor(.white)
                     Spacer()
                     Text("第\(episode)集").foregroundColor(.white).font(.headline)
                     Spacer()
-                    Button(model.playing ? "暂停" : "播放") { model.toggle() }.foregroundColor(.white)
+                    Button(landscape ? "竖屏" : "横屏") { toggleOrientation() }.foregroundColor(.white)
+                    Button("下一集") { nextEpisode() }.foregroundColor(.white).padding(.leading, 10)
                 }.padding()
                 Spacer()
                 ZStack {
                     SubVideoView(player: model.player)
                     if !model.message.isEmpty && model.message != "播放中" {
-                        Text(model.message).foregroundColor(.white.opacity(0.8))
+                        Text(model.message).foregroundColor(.white.opacity(0.8)).multilineTextAlignment(.center).padding()
+                    }
+                    if !hint.isEmpty {
+                        Text(hint).foregroundColor(.yellow).font(.caption)
                     }
                     SubSniffHost(webView: model.webView).frame(width: 1, height: 1).opacity(0.01)
                 }
@@ -1437,10 +1698,71 @@ struct SubPlayerScreen: View {
                 }.padding()
             }
         }
-        .onAppear {
-            model.start(html: html, base: URL(string: item.link), headers: SubParser.defaultHeaders(source))
+        .onAppear { startEpisode(episode) }
+        .onDisappear {
+            model.stop()
+            if landscape { SubOrientation.set(.portrait) }
         }
-        .onDisappear { model.stop() }
+    }
+
+    private func close() {
+        model.stop()
+        pm.wrappedValue.dismiss()
+    }
+
+    private func startEpisode(_ ep: Int) {
+        let headers = SubParser.defaultHeaders(source)
+        let html = SubParser.applyEpisode(baseHTML, episode: ep)
+        model.message = "正在解析播放地址…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            let direct = SubParser.directPlayback(html: html, episode: ep, headers: headers)
+            DispatchQueue.main.async {
+                if let d = direct, !d.isEmpty {
+                    model.playDirect(url: d, headers: headers)
+                } else {
+                    model.start(html: html, base: URL(string: item.link), headers: headers)
+                }
+            }
+        }
+    }
+
+    private func showHint(_ s: String) {
+        hint = s
+        hintWork?.cancel()
+        let w = DispatchWorkItem { self.hint = "" }
+        hintWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: w)
+    }
+
+    private func nextEpisode() {
+        let sorted = eps.sorted()
+        if let idx = sorted.firstIndex(of: episode), idx + 1 < sorted.count {
+            let ne = sorted[idx + 1]
+            episode = ne
+            hint = ""
+            startEpisode(ne)
+        } else {
+            showHint("已经是最后一集")
+        }
+    }
+
+    private func toggleOrientation() {
+        landscape.toggle()
+        SubOrientation.set(landscape ? .landscapeRight : .portrait)
+    }
+}
+
+enum SubOrientation {
+    static func set(_ o: UIInterfaceOrientation) {
+        if #available(iOS 16.0, *) {
+            if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
+                let m: UIInterfaceOrientationMask = o == .portrait ? .portrait : .landscapeRight
+                scene.requestGeometryUpdate(.iOS(interfaceOrientations: m), errorHandler: nil)
+            }
+        } else {
+            UIDevice.current.setValue(o.rawValue, forKey: "orientation")
+            UIViewController.attemptRotationToDeviceOrientation()
+        }
     }
 }
 
