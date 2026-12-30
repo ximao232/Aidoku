@@ -433,7 +433,7 @@ extension SourceViewController {
         snapshot.appendSections([.regular])
         snapshot.appendItems(manga)
 
-        dataSource.apply(snapshot)
+        await dataSource.apply(snapshot)
     }
 
     func insert(items: [MangaInfo]) {
