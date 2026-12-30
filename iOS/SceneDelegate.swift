@@ -165,9 +165,7 @@ struct SubSource: Codable, Identifiable, Equatable {
     var id: String { sourceUrl }
 
     var rawDict: [String: Any] {
-        guard let d = rawJSON.data(using: .utf8),
-              let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return [:] }
-        return o
+        SubSourceCache.shared.dict(sourceUrl, rawJSON)
     }
 
     func str(_ key: String) -> String {
@@ -1631,10 +1629,13 @@ struct SubSniffHost: UIViewRepresentable {
     let webView: WKWebView?
     func makeUIView(context: Context) -> UIView { let v = UIView(); v.isUserInteractionEnabled = false; return v }
     func updateUIView(_ uiView: UIView, context: Context) {
-        guard let w = webView else { return }
-        if w.superview !== uiView {
-            uiView.addSubview(w)
-            w.frame = CGRect(x: 0, y: 0, width: 1, height: 1)
+        if let w = webView {
+            if w.superview !== uiView {
+                uiView.addSubview(w)
+                w.frame = CGRect(x: 0, y: 0, width: 1, height: 1)
+            }
+        } else if !uiView.subviews.isEmpty {
+            uiView.subviews.forEach { $0.removeFromSuperview() }
         }
     }
 }
@@ -1775,3 +1776,23 @@ enum SubTime {
 }
 
 // MARK: - 兼容：订阅源导入用到的旧类型名
+final class SubSourceCache {
+    static let shared = SubSourceCache()
+    private var cache: [String: [String: Any]] = [:]
+    private let lock = NSLock()
+
+    func dict(_ url: String, _ raw: String) -> [String: Any] {
+        lock.lock()
+        if let d = cache[url] {
+            lock.unlock()
+            return d
+        }
+        lock.unlock()
+        guard let data = raw.data(using: .utf8),
+              let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
+        lock.lock()
+        cache[url] = o
+        lock.unlock()
+        return o
+    }
+}
