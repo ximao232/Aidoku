@@ -389,7 +389,7 @@ enum SubCrypto {
         let k = Array(key.utf8)
         let ivb = Array(iv.utf8)
         guard k.count == kCCKeySizeAES128 || k.count == kCCKeySizeAES192 || k.count == kCCKeySizeAES256,
-              ivb.count == kCCBlockSizeAES128, data.count > 0 else { return nil }
+              ivb.count == kCCBlockSizeAES128, !data.isEmpty else { return nil }
         var out = Data(count: data.count + kCCBlockSizeAES128)
         let outLen = out.count
         var numOut = 0
@@ -1275,7 +1275,22 @@ final class SubPlayerModel: NSObject, ObservableObject, WKScriptMessageHandler {
           XMLHttpRequest.prototype.open = function(m,u){ this.__u=u; return xo.apply(this, arguments); };
           XMLHttpRequest.prototype.send = function(){ try{ this.addEventListener('load', function(){ try{ scan(this.responseText); }catch(e){} }); }catch(e){} return xs.apply(this, arguments); };
           var __Hls;
-          try { Object.defineProperty(window, 'Hls', { configurable: true, get: function(){ return __Hls; }, set: function(v){ try { if (v && v.prototype && !v.prototype.__subHooked) { var orig = v.prototype.loadSource; v.prototype.loadSource = function(src){ send(src); return orig.apply(this, arguments); }; v.prototype.__subHooked = true; } } catch(e){} __Hls = v; } }); } catch(e) {}
+          try {
+            Object.defineProperty(window, 'Hls', {
+              configurable: true,
+              get: function(){ return __Hls; },
+              set: function(v){
+                try {
+                  if (v && v.prototype && !v.prototype.__subHooked) {
+                    var orig = v.prototype.loadSource;
+                    v.prototype.loadSource = function(src){ send(src); return orig.apply(this, arguments); };
+                    v.prototype.__subHooked = true;
+                  }
+                } catch(e){}
+                __Hls = v;
+              }
+            });
+          } catch(e) {}
           setTimeout(function(){ try{ var c=document.getElementById('cover'); if(c) c.click(); }catch(e){} }, 600);
         })();
         """#
@@ -1346,16 +1361,16 @@ struct SubVideoView: UIViewRepresentable {
     func makeUIView(context: Context) -> SubPlayerLayerView {
         let v = SubPlayerLayerView()
         v.backgroundColor = .black
-        v.playerLayer.player = player
-        v.playerLayer.videoGravity = .resizeAspect
+        v.playerLayer?.player = player
+        v.playerLayer?.videoGravity = .resizeAspect
         return v
     }
-    func updateUIView(_ uiView: SubPlayerLayerView, context: Context) { uiView.playerLayer.player = player }
+    func updateUIView(_ uiView: SubPlayerLayerView, context: Context) { uiView.playerLayer?.player = player }
 }
 
 final class SubPlayerLayerView: UIView {
     override class var layerClass: AnyClass { AVPlayerLayer.self }
-    var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+    var playerLayer: AVPlayerLayer? { layer as? AVPlayerLayer }
 }
 
 struct SubSniffHost: UIViewRepresentable {
