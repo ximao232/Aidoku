@@ -282,6 +282,7 @@ struct SubHTTPResult {
     var text: String
     var headers: [String: String]
     var data: Data
+    var error: String?
 }
 
 enum SubHTTP {
@@ -314,30 +315,38 @@ enum SubHTTP {
     static func fetch(_ url: String, method: String = "GET", headers: [String: String] = [:], body: Data? = nil, timeout: TimeInterval = 20) -> SubHTTPResult? {
         guard let u = URL(string: url), let scheme = u.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return nil }
         throttle(u)
-        var req = URLRequest(url: u, timeoutInterval: timeout)
-        req.httpMethod = method
-        var h = headers
-        if h.keys.first(where: { $0.lowercased() == "user-agent" }) == nil { h["User-Agent"] = SubText.userAgent }
-        for (k, v) in h { req.setValue(v, forHTTPHeaderField: k) }
-        if let b = body { req.httpBody = b }
-        var result: SubHTTPResult?
-        let sem = DispatchSemaphore(value: 0)
-        let task = URLSession.shared.dataTask(with: req) { data, resp, _ in
-            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            var hdrs: [String: String] = [:]
-            if let rh = (resp as? HTTPURLResponse)?.allHeaderFields as? [String: Any] {
-                for (k, v) in rh { hdrs[k.lowercased()] = "\(v)" }
+        var lastResult: SubHTTPResult?
+        for attempt in 0..<2 {
+            var req = URLRequest(url: u, timeoutInterval: timeout)
+            req.httpMethod = method
+            var h = headers
+            if h.keys.first(where: { $0.lowercased() == "user-agent" }) == nil { h["User-Agent"] = SubText.userAgent }
+            for (k, v) in h { req.setValue(v, forHTTPHeaderField: k) }
+            if let b = body { req.httpBody = b }
+            var result: SubHTTPResult?
+            let sem = DispatchSemaphore(value: 0)
+            let task = URLSession.shared.dataTask(with: req) { data, resp, error in
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                var hdrs: [String: String] = [:]
+                if let rh = (resp as? HTTPURLResponse)?.allHeaderFields as? [String: Any] {
+                    for (k, v) in rh { hdrs[k.lowercased()] = "\(v)" }
+                }
+                let raw = data ?? Data()
+                result = SubHTTPResult(code: code, text: SubText.decode(raw), headers: hdrs, data: raw, error: error?.localizedDescription)
+                sem.signal()
             }
-            let raw = data ?? Data()
-            result = SubHTTPResult(code: code, text: SubText.decode(raw), headers: hdrs, data: raw)
-            sem.signal()
+            task.resume()
+            if sem.wait(timeout: .now() + timeout + 5) == .timedOut {
+                task.cancel()
+                result = SubHTTPResult(code: 0, text: "", headers: [:], data: Data(), error: "请求超时")
+            }
+            lastResult = result
+            let code = result?.code ?? 0
+            if code >= 200 && code < 500 { break }
+            if attempt == 0 { Thread.sleep(forTimeInterval: 1.0) }
         }
-        task.resume()
-        if sem.wait(timeout: .now() + timeout + 5) == .timedOut {
-            task.cancel()
-            return nil
-        }
-        return result
+        return lastResult
+    }
     }
 }
 
@@ -347,6 +356,8 @@ enum SubHTTP {
     func select(_ css: String) -> JSNode
     func size() -> Int
     func get(_ i: Int) -> JSNode
+    func first() -> JSNode?
+    func last() -> JSNode?
     func text() -> String
     func attr(_ name: String) -> String
     func html() -> String
@@ -375,6 +386,10 @@ final class JSNode: NSObject, JSNodeExports {
     func size() -> Int { els.count }
 
     func get(_ i: Int) -> JSNode { (i >= 0 && i < els.count) ? JSNode([els[i]]) : JSNode([]) }
+
+    func first() -> JSNode? { els.first.map { JSNode([$0]) } }
+
+    func last() -> JSNode? { els.last.map { JSNode([$0]) } }
 
     func text() -> String {
         els.map { (try? $0.text()) ?? "" }.filter { !$0.isEmpty }.joined(separator: " ")
@@ -817,6 +832,9 @@ final class SubParser {
         guard let r = SubHTTP.fetch(url, headers: SubParser.defaultHeaders(source)) else {
             return ([], "网络请求失败（可能是限速或超时）")
         }
+        if r.code == 0 {
+            return ([], "网络错误：\(r.error ?? "未知错误")（可稍后重试）")
+        }
         if r.code < 200 || r.code >= 400 {
             return ([], "站点返回 HTTP \(r.code)")
         }
@@ -876,6 +894,17 @@ final class SubParser {
                 if !nums.isEmpty { eps = nums }
             }
         }
+        if eps == [1], let dr = html.range(of: "var D ="),
+           let ddata = SubParser.extractJSONObject(String(html[dr.upperBound...])),
+           let dobj = try? JSONSerialization.jsonObject(with: ddata) as? [String: Any],
+           let arr = dobj["eps"] as? [Any] {
+            var list: [Int] = []
+            for it in arr {
+                if let n = it as? Int { list.append(n) }
+                else if let d = it as? [String: Any], let nv = d["n"], let n = Int("\(nv)") { list.append(n) }
+            }
+            if !list.isEmpty { eps = list }
+        }
         html = SubParser.applyEpisode(html, episode: episode)
         let direct = SubParser.directPlayback(html: html, episode: episode, headers: base)
         return (html, eps, direct)
@@ -883,9 +912,16 @@ final class SubParser {
 
     static func applyEpisode(_ html: String, episode: Int) -> String {
         if episode <= 1 { return html }
-        guard let re = try? NSRegularExpression(pattern: "\"ep\"\\s*:\\s*[0-9]+") else { return html }
-        let ns = html as NSString
-        return re.stringByReplacingMatches(in: html, range: NSRange(location: 0, length: ns.length), withTemplate: "\"ep\":\(episode)")
+        var out = html
+        if let re = try? NSRegularExpression(pattern: "\"ep\"\\s*:\\s*[0-9]+") {
+            let ns = out as NSString
+            out = re.stringByReplacingMatches(in: out, range: NSRange(location: 0, length: ns.length), withTemplate: "\"ep\":\(episode)")
+        }
+        if let re2 = try? NSRegularExpression(pattern: "\"cur\"\\s*:\\s*[0-9]+") {
+            let ns = out as NSString
+            out = re2.stringByReplacingMatches(in: out, range: NSRange(location: 0, length: ns.length), withTemplate: "\"cur\":\(episode)")
+        }
+        return out
     }
 
     /// 西瓜类播放页会在 HTML 内嵌 `var D = {...}` 配置；这里直接调用它的 playback 接口拿 m3u8
@@ -1092,7 +1128,7 @@ struct SubImportView: View {
                         .disableAutocorrection(true)
                         .keyboardType(.URL)
                     Button(loading ? "获取中…" : "从网址读取") { fetchURL() }.disabled(loading || urlText.trimmingCharacters(in: .whitespaces).isEmpty)
-                    Button("从剪贴板读取") { parse(UIPasteboard.general.string ?? "") }
+                    Button("从剪贴板读取") { importClipboard() }
                 }
                 if !message.isEmpty {
                     Section { Text(message).font(.caption).foregroundColor(.secondary) }
@@ -1133,6 +1169,16 @@ struct SubImportView: View {
                     self.message = "读取失败（HTTP \(r?.code ?? 0)）"
                 }
             }
+        }
+    }
+
+    private func importClipboard() {
+        let t = (UIPasteboard.general.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.hasPrefix("http://") || t.hasPrefix("https://") {
+            urlText = t
+            fetchURL()
+        } else {
+            parse(t)
         }
     }
 
@@ -1527,9 +1573,21 @@ final class SubPlayerModel: NSObject, ObservableObject, WKScriptMessageHandler, 
             setTimeout(poll, 400);
           }
           setTimeout(poll, 300);
-          setTimeout(function(){
-            try{ var c = document.getElementById('cover'); if(c) c.click(); }catch(e){}
-          }, 600);
+          var clickedPlay = false;
+          function clickPlay(){
+            try{
+              if (clickedPlay || Object.keys(sent).length > 0) return;
+              var sels = ['#play', '.play-btn', '.play', '#cover', '#player-play', '[data-play]'];
+              for (var ci = 0; ci < sels.length; ci++) {
+                var el = document.querySelector(sels[ci]);
+                if (el) { el.click(); clickedPlay = true; return; }
+              }
+            }catch(e){}
+          }
+          setTimeout(clickPlay, 700);
+          setTimeout(clickPlay, 1800);
+          setTimeout(clickPlay, 3500);
+          setTimeout(clickPlay, 6000);
         })();
         """#
         ucc.addUserScript(WKUserScript(source: hook, injectionTime: .atDocumentStart, forMainFrameOnly: false))
