@@ -1,0 +1,25 @@
+﻿workflows:
+  ios-unsigned:
+    name: Aidoku SubVideo (unsigned)
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+      cocoapods: default
+    scripts:
+      - name: Build
+        script: |
+          set -e
+          xcodebuild -scheme "Aidoku (iOS)" -configuration Release -destination 'generic/platform=iOS' archive -archivePath build/Aidoku.xcarchive CODE_SIGN_IDENTITY= CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO
+      - name: Package IPA
+        script: |
+          set -e
+          APP="build/Aidoku.xcarchive/Products/Applications/Aidoku.app"
+          ls -la "$APP" | head
+          rm -rf Payload Aidoku-SubVideo.ipa
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -r -q Aidoku-SubVideo.ipa Payload
+          ls -la Aidoku-SubVideo.ipa
+    artifacts:
+      - Aidoku-SubVideo.ipa
