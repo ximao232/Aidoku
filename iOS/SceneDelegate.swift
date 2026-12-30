@@ -347,7 +347,6 @@ enum SubHTTP {
         }
         return lastResult
     }
-    }
 }
 
 // ---------- JS 兼容层（JavaScriptCore） ----------
