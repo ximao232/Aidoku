@@ -1093,6 +1093,7 @@ struct SubRemoteImage: View {
     let url: String
     var decodeJS: String = ""
     var headers: [String: String] = [:]
+    var xorKey: Int = 0
     @State private var img: UIImage?
     @State private var loadedURL = ""
 
@@ -1113,7 +1114,7 @@ struct SubRemoteImage: View {
         loadedURL = url
         img = nil
         let target = url
-        SubCover.load(url: url, decodeJS: decodeJS, headers: headers) { image in
+        SubCover.load(url: url, decodeJS: decodeJS, headers: headers, xorKey: xorKey) { image in
             if loadedURL == target { self.img = image }
         }
     }
@@ -1129,7 +1130,7 @@ enum SubCover {
         return (ns.substring(with: ms[0].range(at: 1)), ns.substring(with: ms[1].range(at: 1)))
     }
 
-    static func load(url: String, decodeJS: String, headers: [String: String], completion: @escaping (UIImage?) -> Void) {
+    static func load(url: String, decodeJS: String, headers: [String: String], xorKey: Int = 0, completion: @escaping (UIImage?) -> Void) {
         guard let u = URL(string: url) else {
             DispatchQueue.main.async { completion(nil) }
             return
@@ -1142,6 +1143,7 @@ enum SubCover {
                 return
             }
             var imgData = data
+            if xorKey > 0 { imgData = Data(imgData.map { UInt8(Int($0) ^ xorKey) }) }
             if let (k, iv) = keyIV(decodeJS),
                let dec = SubCrypto.aesCBC(data, key: k, iv: iv, decrypt: true, padding: false) {
                 imgData = dec
@@ -1240,6 +1242,7 @@ final class SubSourceModel: ObservableObject {
     @Published var items: [SubArticle] = []
     @Published var loading = false
     @Published var error = ""
+    @Published var noMore = false
     private var source: SubSource?
     private var page = 1
     private var token = 0
@@ -1266,6 +1269,7 @@ final class SubSourceModel: ObservableObject {
         loading = true
         error = ""
         items = []
+        noMore = false
         DispatchQueue.global(qos: .userInitiated).async {
             let res = SubParser(s).list(channel: ch, page: 1)
             DispatchQueue.main.async {
@@ -1292,6 +1296,7 @@ final class SubSourceModel: ObservableObject {
                 self.page = next
                 self.items.append(contentsOf: added)
                 self.loading = false
+                if added.isEmpty { self.noMore = true }
             }
         }
     }
@@ -1330,7 +1335,7 @@ struct SubSourceView: View {
                         ForEach(model.items) { item in
                             NavigationLink(destination: SubDetailView(source: source, item: item)) {
                                 HStack(spacing: 10) {
-                                    SubRemoteImage(url: item.image, decodeJS: source.str("coverDecodeJs"), headers: SubParser.defaultHeaders(source)).frame(width: 80, height: 110).cornerRadius(6)
+                                    SubRemoteImage(url: item.image, decodeJS: source.str("coverDecodeJs"), headers: SubParser.defaultHeaders(source), xorKey: Int(source.str("coverXor")) ?? 0).frame(width: 80, height: 110).cornerRadius(6)
                                     VStack(alignment: .leading, spacing: 4) {
                                         Text(item.title).font(.body).lineLimit(3)
                                         if !item.pubDate.isEmpty { Text(item.pubDate).font(.caption).foregroundColor(.secondary) }
@@ -1342,7 +1347,17 @@ struct SubSourceView: View {
                             Divider().padding(.leading)
                         }
                         if let ch = selected {
-                            Button(model.loading ? "加载中…" : "加载更多") { model.loadMore(ch) }.padding()
+                            if model.noMore {
+                                Text("没有更多了").font(.caption).foregroundColor(.secondary).padding()
+                            } else {
+                                ZStack {
+                                    Text("上拉加载更多").font(.caption).foregroundColor(.secondary)
+                                    if model.loading { ProgressView() }
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding()
+                                .onAppear { model.loadMore(ch) }
+                            }
                         }
                     }
                 }
@@ -1372,7 +1387,7 @@ struct SubDetailView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                SubRemoteImage(url: item.image, decodeJS: source.str("coverDecodeJs"), headers: SubParser.defaultHeaders(source))
+                SubRemoteImage(url: item.image, decodeJS: source.str("coverDecodeJs"), headers: SubParser.defaultHeaders(source), xorKey: Int(source.str("coverXor")) ?? 0)
                     .frame(maxWidth: .infinity).frame(height: 260).clipped()
                 Text(item.title).font(.title3).bold()
                 if !item.pubDate.isEmpty { Text(item.pubDate).font(.caption).foregroundColor(.secondary) }
@@ -1443,6 +1458,8 @@ final class SubPlayerModel: NSObject, ObservableObject, WKScriptMessageHandler, 
     private var endObserver: NSObjectProtocol?
     private var timeoutWork: DispatchWorkItem?
     private var statusObs: NSKeyValueObservation?
+    private var altCandidates: [(String, [String: String])] = []
+    private var altIndex = 0
 
     override init() {
         super.init()
@@ -1503,28 +1520,63 @@ final class SubPlayerModel: NSObject, ObservableObject, WKScriptMessageHandler, 
         loadedURL = s
         timeoutWork?.cancel()
         timeoutWork = nil
+        altCandidates = []
+        altIndex = 0
         guard let u = URL(string: s) else {
             message = "播放地址无效"
             return
         }
-        let opts: [String: Any] = ["AVURLAssetHTTPHeaderFieldsKey": headers]
+        startItem(u, hdrs: headers)
+        stopWeb()
+        guard let host = u.host, host.contains("."), !isIP(host) else { return }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let ips = SubDoH.resolve(host)
+            DispatchQueue.main.async {
+                guard let self = self, self.loadedURL == s, !ips.isEmpty else { return }
+                var hh = self.headers
+                hh["Host"] = host
+                var list: [(String, [String: String])] = []
+                let q = u.query.map { "?" + $0 } ?? ""
+                for ip in ips.prefix(4) {
+                    if let alt = URL(string: "http://" + ip + u.path + q) { list.append((alt.absoluteString, hh)) }
+                }
+                self.altCandidates = list
+                if self.player.currentItem?.status == .failed || self.player.currentItem == nil { self.tryNextAlt() }
+            }
+        }
+    }
+
+    private func isIP(_ host: String) -> Bool {
+        return host.range(of: "^[0-9.]+$", options: .regularExpression) != nil
+    }
+
+    private func startItem(_ u: URL, hdrs: [String: String]) {
+        let opts: [String: Any] = ["AVURLAssetHTTPHeaderFieldsKey": hdrs]
         let item = AVPlayerItem(asset: AVURLAsset(url: u, options: opts))
         player.replaceCurrentItem(with: item)
+        playing = false
+        message = ""
         statusObs = item.observe(\.status, options: [.new]) { [weak self] it, _ in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 if it.status == .failed {
+                    if self.tryNextAlt() { return }
                     self.playing = false
                     self.message = "播放失败：" + (it.error?.localizedDescription ?? "未知错误")
                 } else if it.status == .readyToPlay {
-                    self.message = "播放中"
+                    self.message = ""
                 }
             }
         }
-        playing = true
-        message = "播放中"
-        player.play()
-        stopWeb()
+    }
+
+    @discardableResult
+    private func tryNextAlt() -> Bool {
+        guard altIndex < altCandidates.count else { return false }
+        let (u, h) = altCandidates[altIndex]
+        altIndex += 1
+        if let url = URL(string: u) { startItem(url, hdrs: h) }
+        return true
     }
 
     func start(html: String, base: URL?, headers: [String: String]) {
@@ -1753,49 +1805,30 @@ struct SubPlayerScreen: View {
     @State private var hint = ""
     @State private var hintWork: DispatchWorkItem?
     @State private var landscape = false
+    @State private var showControls = true
+    @State private var seekBase: Double = -1
+    @State private var seekPreview = ""
 
     var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-            VStack(spacing: 0) {
-                HStack {
-                    Button("关闭") { close() }.foregroundColor(.white)
-                    Spacer()
-                    Text("第\(episode)集").foregroundColor(.white).font(.headline)
-                    Spacer()
-                    Button(landscape ? "竖屏" : "横屏") { toggleOrientation() }.foregroundColor(.white)
-                    Button("下一集") { nextEpisode() }.foregroundColor(.white).padding(.leading, 10)
-                }.padding()
-                Spacer()
-                ZStack {
-                    SubVideoView(player: model.player)
-                    if !model.message.isEmpty && model.message != "播放中" {
-                        Text(model.message).foregroundColor(.white.opacity(0.8)).multilineTextAlignment(.center).padding()
-                    }
-                    if !hint.isEmpty {
-                        Text(hint).foregroundColor(.yellow).font(.caption)
-                    }
-                    SubSniffHost(webView: model.webView).frame(width: 1, height: 1).opacity(0.01)
-                }
-                .frame(maxWidth: .infinity).frame(height: 220)
-                .contentShape(Rectangle())
-                .onTapGesture { model.toggle() }
-                .onLongPressGesture(minimumDuration: 0.25, maximumDistance: 40, pressing: { on in model.boost(on) }, perform: {})
-                Spacer()
-                VStack(spacing: 6) {
-                    Slider(value: Binding(get: { dragging ? dragValue : min(max(model.position, 0), max(model.duration, 0.1)) }, set: { dragValue = $0 }),
-                           in: 0...max(model.duration, 0.1),
-                           onEditingChanged: { editing in
-                               dragging = editing
-                               if !editing { model.seek(dragValue) }
-                           })
-                    HStack {
-                        Text(SubTime.fmt(dragging ? dragValue : model.position)).font(.caption).foregroundColor(.white)
+        GeometryReader { geo in
+            ZStack {
+                Color.black.ignoresSafeArea()
+                videoArea(geo)
+                if !landscape || showControls {
+                    VStack(spacing: 0) {
+                        topBar
                         Spacer()
-                        Text(SubTime.fmt(model.duration)).font(.caption).foregroundColor(.white)
+                        bottomBar
                     }
-                    Text("长按画面 2x 加速（松手恢复）").font(.caption2).foregroundColor(.white.opacity(0.6))
-                }.padding()
+                }
+                centerButton
+                if !hint.isEmpty {
+                    Text(hint).foregroundColor(.yellow).font(.caption)
+                }
+                if !seekPreview.isEmpty {
+                    Text(seekPreview).foregroundColor(.white).font(.headline)
+                }
+                SubSniffHost(webView: model.webView).frame(width: 1, height: 1).opacity(0.01)
             }
         }
         .onAppear { startEpisode(episode) }
@@ -1805,8 +1838,74 @@ struct SubPlayerScreen: View {
         }
     }
 
+    private func videoArea(_ geo: GeometryProxy) -> some View {
+        SubVideoView(player: model.player)
+            .frame(width: geo.size.width, height: landscape ? geo.size.height : 220)
+            .contentShape(Rectangle())
+            .onTapGesture(count: 2) { model.toggle() }
+            .onTapGesture(count: 1) {
+                if landscape { withAnimation { showControls.toggle() } }
+            }
+            .onLongPressGesture(minimumDuration: 0.25, maximumDistance: 40, pressing: { on in model.boost(on) }, perform: {})
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 25)
+                    .onChanged { v in
+                        guard abs(v.translation.width) > abs(v.translation.height) else { return }
+                        if seekBase < 0 { seekBase = model.position }
+                        let target = seekBase + Double(v.translation.width) / 8.0
+                        let clamped = max(0, min(target, max(model.duration, 0.1)))
+                        seekPreview = "快进到 " + SubTime.fmt(clamped)
+                    }
+                    .onEnded { v in
+                        if seekBase >= 0 {
+                            let target = seekBase + Double(v.translation.width) / 8.0
+                            model.seek(max(0, min(target, max(model.duration, 0.1))))
+                        }
+                        seekBase = -1
+                        seekPreview = ""
+                    }
+            )
+    }
+
+    private var topBar: some View {
+        HStack {
+            Button("关闭") { close() }.foregroundColor(.white)
+            Spacer()
+            Text("第\(episode)集").foregroundColor(.white).font(.headline)
+            Spacer()
+            Button(landscape ? "竖屏" : "横屏") { toggleOrientation() }.foregroundColor(.white)
+            Button("下一集") { nextEpisode() }.foregroundColor(.white).padding(.leading, 10)
+        }.padding()
+    }
+
+    private var bottomBar: some View {
+        VStack(spacing: 6) {
+            Slider(value: Binding(get: { dragging ? dragValue : min(max(model.position, 0), max(model.duration, 0.1)) }, set: { dragValue = $0 }),
+                   in: 0...max(model.duration, 0.1),
+                   onEditingChanged: { editing in
+                       dragging = editing
+                       if !editing { model.seek(dragValue) }
+                   })
+            HStack {
+                Text(SubTime.fmt(dragging ? dragValue : model.position)).font(.caption).foregroundColor(.white)
+                Spacer()
+                Text(SubTime.fmt(model.duration)).font(.caption).foregroundColor(.white)
+            }
+        }.padding()
+    }
+
+    private var centerButton: some View {
+        Button { model.toggle() } label: {
+            Image(systemName: model.playing ? "pause.circle.fill" : "play.circle.fill")
+                .font(.system(size: 56))
+                .foregroundColor(.white.opacity(0.85))
+        }
+        .opacity((landscape && !showControls && model.playing) ? 0 : 1)
+    }
+
     private func close() {
         model.stop()
+        if landscape { SubOrientation.set(.portrait) }
         pm.wrappedValue.dismiss()
     }
 
@@ -1848,21 +1947,31 @@ struct SubPlayerScreen: View {
 
     private func toggleOrientation() {
         landscape.toggle()
-        SubOrientation.set(landscape ? .landscapeRight : .portrait)
+        if landscape {
+            showControls = false
+            SubOrientation.set(.landscapeRight)
+        } else {
+            showControls = true
+            SubOrientation.set(.portrait)
+        }
     }
 }
 
-enum SubOrientation {
-    static func set(_ o: UIInterfaceOrientation) {
-        if #available(iOS 16.0, *) {
-            if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
-                let m: UIInterfaceOrientationMask = o == .portrait ? .portrait : .landscapeRight
-                scene.requestGeometryUpdate(.iOS(interfaceOrientations: m), errorHandler: nil)
+enum SubDoH {
+    static func resolve(_ host: String) -> [String] {
+        let servers = ["https://doh.pub/dns-query?name=\(host)&type=A", "https://dns.alidns.com/resolve?name=\(host)&type=A"]
+        for srv in servers {
+            guard let r = SubHTTP.fetch(srv, headers: ["Accept": "application/dns-json"], timeout: 8),
+                  let d = r.text.data(using: .utf8),
+                  let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+                  let ans = j["Answer"] as? [[String: Any]] else { continue }
+            var ips: [String] = []
+            for a in ans {
+                if let t = a["type"] as? Int, t == 1, let ip = a["data"] as? String, !ips.contains(ip) { ips.append(ip) }
             }
-        } else {
-            UIDevice.current.setValue(o.rawValue, forKey: "orientation")
-            UIViewController.attemptRotationToDeviceOrientation()
+            if !ips.isEmpty { return ips }
         }
+        return []
     }
 }
 
