@@ -126,7 +126,9 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
             let dataLoader: DataLoader = {
                 let config = URLSessionConfiguration.default
                 config.urlCache = nil
-                return DataLoader(configuration: config)
+                let loader = DataLoader(configuration: config)
+                loader.delegate = InsecureImageSessionDelegate()
+                return loader
             }()
             let dataCache = try? DataCache(name: "xyz.skitty.Aidoku.datacache") // disk cache
             let imageCache = Nuke.ImageCache() // memory cache
