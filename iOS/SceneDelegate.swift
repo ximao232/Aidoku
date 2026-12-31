@@ -150,6 +150,18 @@ enum SubText {
     static func clean(_ s: String) -> String {
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
+
+    static func noEmoji(_ s: String) -> String {
+        var out = ""
+        for u in s.unicodeScalars {
+            let v = u.value
+            if v >= 0x1F000 && v <= 0x1FAFF { continue }
+            if v >= 0x2600 && v <= 0x27BF { continue }
+            if v == 0xFE0F || v == 0x200D { continue }
+            out.unicodeScalars.append(u)
+        }
+        return out.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 }
 
 // ---------- 模型 & 存储 ----------
@@ -881,13 +893,14 @@ final class SubParser {
         return out
     }
 
-    func channelURL(_ ch: SubChannel, page: Int) -> String {
+    func channelURL(_ ch: SubChannel, page: Int, sub: String = "") -> String {
         let js = SubJS(source: source)
+        js.ctx.setObject(sub, forKeyedSubscript: "sub" as NSString)
         return js.expandTemplate(ch.template, baseUrl: source.sourceUrl, page: page)
     }
 
-    func list(channel: SubChannel, page: Int) -> (items: [SubArticle], error: String?) {
-        let url = channelURL(channel, page: page)
+    func list(channel: SubChannel, page: Int, sub: String = "") -> (items: [SubArticle], error: String?) {
+        let url = channelURL(channel, page: page, sub: sub)
         guard let r = SubHTTP.fetch(url, headers: SubParser.defaultHeaders(source)) else {
             return ([], "网络请求失败（可能是限速或超时）")
         }
@@ -1301,6 +1314,12 @@ struct SubImportView: View {
     }
 }
 
+struct SubOption: Identifiable {
+    let id = UUID()
+    let title: String
+    let value: String
+}
+
 final class SubSourceModel: ObservableObject {
     @Published var channels: [SubChannel] = []
     @Published var items: [SubArticle] = []
@@ -1308,6 +1327,10 @@ final class SubSourceModel: ObservableObject {
     @Published var error = ""
     @Published var noMore = false
     @Published var searchMode = false
+    @Published var subs: [SubOption] = []
+    @Published var selectedSub = 0
+    @Published private(set) var currentChannel: SubChannel?
+    private var currentSub = ""
     private var lastKeyword = ""
     private var source: SubSource?
     private var page = 1
@@ -1333,16 +1356,33 @@ final class SubSourceModel: ObservableObject {
 
     func select(_ ch: SubChannel) {
         guard let s = source else { return }
+        currentChannel = ch
         if ch.title == "搜索" && ch.template.isEmpty {
             searchMode = true
             token += 1
+            page = 1
             items = []
             error = ""
             loading = false
             noMore = false
+            subs = []
+            selectedSub = 0
+            currentSub = ""
             return
         }
         searchMode = false
+        var opts: [SubOption] = []
+        let raw = s.str("subs")
+        if let d = raw.data(using: .utf8), let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+           let arr = o[ch.title] as? [[String: Any]] {
+            for it in arr {
+                if let t = it["t"] as? String, let v = it["v"] as? String { opts.append(SubOption(title: t, value: v)) }
+            }
+        }
+        subs = opts
+        selectedSub = 0
+        currentSub = opts.first?.value ?? ""
+        let subVal = currentSub
         token += 1
         let my = token
         page = 1
@@ -1351,7 +1391,30 @@ final class SubSourceModel: ObservableObject {
         items = []
         noMore = false
         DispatchQueue.global(qos: .userInitiated).async {
-            let res = SubParser(s).list(channel: ch, page: 1)
+            let res = SubParser(s).list(channel: ch, page: 1, sub: subVal)
+            DispatchQueue.main.async {
+                guard my == self.token else { return }
+                self.items = res.items
+                self.loading = false
+                self.error = res.error ?? ""
+            }
+        }
+    }
+
+    func selectSub(_ idx: Int) {
+        guard let s = source, let ch = currentChannel, !searchMode, idx >= 0, idx < subs.count else { return }
+        selectedSub = idx
+        currentSub = subs[idx].value
+        let subVal = currentSub
+        token += 1
+        let my = token
+        page = 1
+        loading = true
+        error = ""
+        items = []
+        noMore = false
+        DispatchQueue.global(qos: .userInitiated).async {
+            let res = SubParser(s).list(channel: ch, page: 1, sub: subVal)
             DispatchQueue.main.async {
                 guard my == self.token else { return }
                 self.items = res.items
@@ -1412,8 +1475,9 @@ final class SubSourceModel: ObservableObject {
         let my = token
         loading = true
         let next = page + 1
+        let subVal = currentSub
         DispatchQueue.global(qos: .userInitiated).async {
-            let res = SubParser(s).list(channel: ch, page: next)
+            let res = SubParser(s).list(channel: ch, page: next, sub: subVal)
             DispatchQueue.main.async {
                 guard my == self.token else { return }
                 let links = Set(self.items.map { $0.link })
@@ -1431,7 +1495,6 @@ final class SubSourceModel: ObservableObject {
 struct SubSourceView: View {
     let source: SubSource
     @StateObject private var model = SubSourceModel()
-    @State private var selected: SubChannel?
     @State private var searchText = ""
 
     var body: some View {
@@ -1451,14 +1514,29 @@ struct SubSourceView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(model.channels) { ch in
-                            Button(ch.title) { selected = ch; model.select(ch) }
+                            Button(ch.title) { model.select(ch) }
                                 .font(.subheadline)
                                 .padding(.horizontal, 10).padding(.vertical, 6)
-                                .background(selected?.id == ch.id ? Color.pink : Color.gray.opacity(0.2))
-                                .foregroundColor(selected?.id == ch.id ? .white : .primary)
+                                .background(model.currentChannel?.id == ch.id ? Color.pink : Color.gray.opacity(0.2))
+                                .foregroundColor(model.currentChannel?.id == ch.id ? .white : .primary)
                                 .cornerRadius(14)
                         }
                     }.padding(.horizontal).padding(.vertical, 8)
+                }
+                Divider()
+            }
+            if !model.subs.isEmpty && !model.searchMode {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(Array(model.subs.enumerated()), id: \.offset) { idx, sub in
+                            Button(sub.title) { model.selectSub(idx) }
+                                .font(.footnote)
+                                .padding(.horizontal, 10).padding(.vertical, 5)
+                                .background(model.selectedSub == idx ? Color.pink.opacity(0.85) : Color.gray.opacity(0.15))
+                                .foregroundColor(model.selectedSub == idx ? .white : .primary)
+                                .cornerRadius(12)
+                        }
+                    }.padding(.horizontal).padding(.vertical, 6)
                 }
                 Divider()
             }
@@ -1483,7 +1561,7 @@ struct SubSourceView: View {
                             }
                             Divider().padding(.leading)
                         }
-                        if let ch = selected {
+                        if let ch = model.currentChannel {
                             if model.noMore {
                                 Text("没有更多了").font(.caption).foregroundColor(.secondary).padding()
                             } else {
@@ -1500,7 +1578,8 @@ struct SubSourceView: View {
                 }
             }
         }
-        .navigationTitle(source.sourceName)
+        .navigationTitle(SubText.noEmoji(source.sourceName))
+        .navigationBarTitleDisplayMode(.inline)
         .onAppear { model.start(source) }
     }
 }
@@ -2532,8 +2611,17 @@ struct SubFavView: View {
     }
 
     private func row(_ f: SubFavItem) -> some View {
-        HStack(spacing: 10) {
-            SubRemoteImage(url: f.image).frame(width: 64, height: 88).cornerRadius(6)
+        var decodeJS = ""
+        var headers: [String: String] = [:]
+        var xorKey = 0
+        if let src = SubStore.shared.sources.first(where: { $0.sourceUrl == f.sourceUrl }) {
+            decodeJS = src.str("coverDecodeJs")
+            headers = SubParser.defaultHeaders(src)
+            xorKey = Int(src.str("coverXor")) ?? 0
+        }
+        return HStack(spacing: 10) {
+            SubRemoteImage(url: f.image, decodeJS: decodeJS, headers: headers, xorKey: xorKey)
+                .frame(width: 64, height: 88).cornerRadius(6)
             VStack(alignment: .leading, spacing: 4) {
                 Text(f.title).lineLimit(2)
                 if !f.desc.isEmpty {
