@@ -355,7 +355,7 @@ enum SubHTTP {
             if let b = body { req.httpBody = b }
             var result: SubHTTPResult?
             let sem = DispatchSemaphore(value: 0)
-            let task = URLSession.shared.dataTask(with: req) { data, resp, error in
+            let task = SubHTTPInsecureSession.dataTask(with: req) { data, resp, error in
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
                 var hdrs: [String: String] = [:]
                 if let rh = (resp as? HTTPURLResponse)?.allHeaderFields as? [String: Any] {
@@ -1244,7 +1244,7 @@ enum SubCover {
         }
         var req = URLRequest(url: u, timeoutInterval: 20)
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
-        URLSession.shared.dataTask(with: req) { data, _, _ in
+        SubHTTPInsecureSession.dataTask(with: req) { data, _, _ in
             guard let data = data, !data.isEmpty else {
                 DispatchQueue.main.async { completion(nil) }
                 return
@@ -1898,7 +1898,7 @@ final class SubPlayerModel: NSObject, ObservableObject, WKScriptMessageHandler, 
         guard u.absoluteString.lowercased().contains(".m3u8") else { done(u); return }
         var req = URLRequest(url: u, timeoutInterval: 10)
         for (k, v) in hdrs { req.setValue(v, forHTTPHeaderField: k) }
-        URLSession.shared.dataTask(with: req) { data, _, _ in
+        SubHTTPInsecureSession.dataTask(with: req) { data, _, _ in
             var out = u
             if let d = data, let t = String(data: d, encoding: .utf8), t.contains("#EXT-X-STREAM-INF") {
                 var bestBW = -1
@@ -2583,7 +2583,7 @@ final class SubRelayServer {
         var req = URLRequest(url: u, timeoutInterval: 20)
         req.setValue(host, forHTTPHeaderField: "Host")
         for (k, v) in headers where k.lowercased() != "host" { req.setValue(v, forHTTPHeaderField: k) }
-        URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
+        SubHTTPInsecureSession.dataTask(with: req) { [weak self] data, resp, _ in
             guard let self = self else { conn.cancel(); return }
             guard let data = data, let http = resp as? HTTPURLResponse else {
                 self.ipIdx += 1
@@ -2707,3 +2707,15 @@ struct SubFavView: View {
         }
     }
 }
+
+final class SubTrustDelegate: NSObject, URLSessionDelegate {
+    func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge, completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust, let trust = challenge.protectionSpace.serverTrust {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+        } else {
+            completionHandler(.performDefaultHandling, nil)
+        }
+    }
+}
+
+let SubHTTPInsecureSession = URLSession(configuration: .default, delegate: SubTrustDelegate(), delegateQueue: nil)
