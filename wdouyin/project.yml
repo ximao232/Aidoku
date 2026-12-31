@@ -1,0 +1,24 @@
+name: LiteDouyin
+options:
+  bundleIdPrefix: me.reggie
+  deploymentTarget:
+    iOS: "15.0"
+targets:
+  LiteDouyin:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+    info:
+      path: Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: me.reggie.litedouyin
+        PRODUCT_NAME: LiteDouyin
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1"
+        SWIFT_VERSION: "5.0"
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: ""
