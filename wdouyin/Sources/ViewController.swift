@@ -19,10 +19,14 @@ final class ViewController: UIViewController, WKNavigationDelegate, WKUIDelegate
         'html,body{width:100vw!important;max-width:100vw!important;overflow-x:hidden!important;}',
         '.cXR8kOAg,.QBGm3boE{display:none!important;}',
         '[class*="recommend-slidelist"]{left:0!important;width:100vw!important;}',
-        '[class*="dySwiperSlide"],.xg-video-container,.xgplayer,.playerContainer,.basePlayerContainer,.slider-video{width:100vw!important;max-width:100vw!important;}',
-        '.LookModalFrameFast{position:fixed!important;left:0!important;top:0!important;width:100vw!important;height:100vh!important;max-width:none!important;}',
+        '[class*="dySwiperSlide"]{width:100vw!important;height:100vh!important;max-width:100vw!important;}',
+        '.xg-video-container,.xgplayer,.playerContainer,.basePlayerContainer,.slider-video{width:100vw!important;max-width:100vw!important;}',
+        '[data-e2e="feed-video-nickname"]{position:absolute!important;left:12px!important;bottom:92px!important;top:auto!important;max-width:62vw!important;font-size:15px!important;z-index:50!important;}',
+        '[data-e2e="video-desc"]{position:absolute!important;left:12px!important;bottom:60px!important;top:auto!important;max-width:62vw!important;font-size:13px!important;line-height:1.35!important;max-height:40px;overflow:hidden;z-index:50!important;}',
+        '.LookModalFrameFast{position:fixed!important;left:0!important;top:0!important;width:100vw!important;height:100vh!important;max-width:none!important;z-index:9999!important;}',
         '#login-panel-new{max-width:100vw!important;}',
-        '[class*="messageMessageListwrapper"],[class*="messageEditorinputArea"]{max-width:100vw!important;}'
+        '[class*="messageMessageListwrapper"],[class*="messageEditorinputArea"]{max-width:100vw!important;}',
+        '[class*="im-dialog"],[class*="conversation"]{max-width:100vw!important;}'
       ].join('');
 
       function addStyle(){
@@ -47,8 +51,34 @@ final class ViewController: UIViewController, WKNavigationDelegate, WKUIDelegate
           if (last) last.style.setProperty('display', 'none', 'important');
         }catch(e){}
       }
-      setTimeout(hideSidebar, 800);
-      setTimeout(hideSidebar, 2500);
+
+      function layout(){
+        try{
+          // 顶部只保留搜索、通知、消息、登录
+          document.querySelectorAll('#douyin-header .iLNqted2').forEach(function(el){
+            if ((el.innerText || '').trim() !== '通知') el.style.setProperty('display', 'none', 'important');
+          });
+          var av = document.querySelector('#douyin-header a[data-e2e="live-avatar"], #douyin-header .kBTet_pJ');
+          if (av) { var p = av; for (var k = 0; k < 3 && p; k++) p = p.parentElement; if (p) p.style.setProperty('display', 'none', 'important'); }
+          // 右侧操作列：找到同时包含头像/关注/点赞/评论/收藏/分享的容器，改为贴右下角
+          var digg = document.querySelector('[data-e2e="video-player-digg"]');
+          if (digg) {
+            var box = digg;
+            for (var i = 0; i < 8 && box; i++) {
+              if (box.querySelector('[data-e2e="video-player-share"]') && box.querySelector('[data-e2e="feed-follow-icon"]')) break;
+              box = box.parentElement;
+            }
+            if (box) {
+              box.style.setProperty('position', 'absolute', 'important');
+              box.style.setProperty('right', '6px', 'important');
+              box.style.setProperty('bottom', '86px', 'important');
+              box.style.setProperty('left', 'auto', 'important');
+              box.style.setProperty('top', 'auto', 'important');
+              box.style.setProperty('z-index', '60', 'important');
+            }
+          }
+        }catch(e){}
+      }
 
       function fixMute(){
         try{
@@ -62,18 +92,16 @@ final class ViewController: UIViewController, WKNavigationDelegate, WKUIDelegate
           }
         }catch(e){}
       }
-      setInterval(fixMute, 700);
 
       function go(dir){
         try{
-          var arrow = document.querySelector(dir > 0 ? '[data-e2e="video-switch-next-arrow"], .xgplayer-playswitch-next' : '[data-e2e="video-switch-prev-arrow"], .xgplayer-playswitch-prev');
+          var arrow = document.querySelector(dir > 0 ? '[data-e2e="video-switch-next-arrow"]' : '[data-e2e="video-switch-prev-arrow"]');
           if (arrow) { arrow.click(); return; }
         }catch(e){}
         try{
           var target = document.querySelector('[class*="slidelist"]') || document.body;
           var dy = dir > 0 ? 260 : -260;
           target.dispatchEvent(new WheelEvent('wheel', { deltaY: dy, bubbles: true, cancelable: true }));
-          document.dispatchEvent(new WheelEvent('wheel', { deltaY: dy, bubbles: true, cancelable: true }));
         }catch(e){}
         try{
           var key = dir > 0 ? 'ArrowDown' : 'ArrowUp';
@@ -99,7 +127,8 @@ final class ViewController: UIViewController, WKNavigationDelegate, WKUIDelegate
       setInterval(function(){
         hideSidebar();
         addStyle();
-      }, 2000);
+        layout();
+      }, 1500);
     })();
 
 """#
