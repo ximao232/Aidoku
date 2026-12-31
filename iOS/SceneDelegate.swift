@@ -901,7 +901,20 @@ final class SubParser {
 
     func list(channel: SubChannel, page: Int, sub: String = "") -> (items: [SubArticle], error: String?) {
         let url = channelURL(channel, page: page, sub: sub)
-        guard let r = SubHTTP.fetch(url, headers: SubParser.defaultHeaders(source)) else {
+        var method = "GET"
+        var body: Data?
+        var headers = SubParser.defaultHeaders(source)
+        var urlPart = url
+        if let r = url.range(of: ",{") {
+            urlPart = String(url[..<r.lowerBound])
+            let jsonPart = String(url[r.lowerBound...].dropFirst(1))
+            if let d = jsonPart.data(using: .utf8), let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+                if let m = o["method"] as? String { method = m.uppercased() }
+                if let b = o["body"] as? String { body = b.data(using: .utf8) }
+                if let hh = o["headers"] as? [String: Any] { for (k, v) in hh { headers[k] = "\(v)" } }
+            }
+        }
+        guard let r = SubHTTP.fetch(urlPart, method: method, headers: headers, body: body) else {
             return ([], "网络请求失败（可能是限速或超时）")
         }
         if r.code == 0 {
@@ -1046,7 +1059,7 @@ final class SubParser {
     }
 
     // 搜索（模板 URL + 可选的 ,{options} JSON）
-    func search(keyword: String, page: Int) -> [SubArticle] {
+    func search(keyword: String, page: Int, sub: String = "") -> [SubArticle] {
         var tpl = source.str("searchUrl")
         guard !tpl.isEmpty else { return [] }
         var method = "GET"
@@ -1057,9 +1070,11 @@ final class SubParser {
         if trimmed.hasPrefix("@js:") {
             let js = SubJS(source: source)
             js.setGlobals(result: "", baseUrl: source.sourceUrl, key: keyword, page: page)
+            js.ctx.setObject(sub, forKeyedSubscript: "sub" as NSString)
             url = js.valueToString(js.evalRaw(String(trimmed.dropFirst(4))))
         } else {
             let js = SubJS(source: source)
+            js.ctx.setObject(sub, forKeyedSubscript: "sub" as NSString)
             let expanded = js.expandTemplate(tpl, baseUrl: source.sourceUrl, key: keyword, page: page)
             var urlPart = expanded
             if let r = expanded.range(of: ",{") {
@@ -1201,13 +1216,22 @@ enum SubCover {
     static func keyIV(_ js: String) -> (String, String)? {
         guard js.contains("AES/CBC") else { return nil }
         let ns = js as NSString
-        guard let re = try? NSRegularExpression(pattern: "[\"']([0-9a-fA-F]{16})[\"']") else { return nil }
-        let ms = re.matches(in: js, range: NSRange(location: 0, length: ns.length))
-        guard ms.count >= 2 else { return nil }
-        return (ns.substring(with: ms[0].range(at: 1)), ns.substring(with: ms[1].range(at: 1)))
+        for pattern in ["[\"']([0-9a-fA-F]{16})[\"']", "[\"']([^\"']{16})[\"']"] {
+            guard let re = try? NSRegularExpression(pattern: pattern) else { continue }
+            let ms = re.matches(in: js, range: NSRange(location: 0, length: ns.length))
+            if ms.count >= 2 { return (ns.substring(with: ms[0].range(at: 1)), ns.substring(with: ms[1].range(at: 1))) }
+        }
+        return nil
     }
 
     static func load(url: String, decodeJS: String, headers: [String: String], xorKey: Int = 0, completion: @escaping (UIImage?) -> Void) {
+        if url.hasPrefix("data:") {
+            var b64 = url
+            if let r = url.range(of: ",") { b64 = String(url[r.upperBound...]) }
+            let im = Data(base64Encoded: b64, options: .ignoreUnknownCharacters).flatMap { UIImage(data: $0) }
+            DispatchQueue.main.async { completion(im) }
+            return
+        }
         guard let u = URL(string: url) else {
             DispatchQueue.main.async { completion(nil) }
             return
@@ -1222,8 +1246,16 @@ enum SubCover {
             var imgData = data
             if xorKey > 0 { imgData = Data(imgData.map { UInt8(Int($0) ^ xorKey) }) }
             if let (k, iv) = keyIV(decodeJS),
-               let dec = SubCrypto.aesCBC(data, key: k, iv: iv, decrypt: true, padding: false) {
-                imgData = dec
+               let dec = SubCrypto.aesCBC(data, key: k, iv: iv, decrypt: true, padding: true)
+                    ?? SubCrypto.aesCBC(data, key: k, iv: iv, decrypt: true, padding: false) {
+                if UIImage(data: dec) != nil {
+                    imgData = dec
+                } else if let txt = String(data: dec, encoding: .utf8),
+                          let b = Data(base64Encoded: txt.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                    imgData = b
+                } else {
+                    imgData = dec
+                }
             }
             let img = UIImage(data: imgData)
             DispatchQueue.main.async { completion(img) }
@@ -1365,9 +1397,17 @@ final class SubSourceModel: ObservableObject {
             error = ""
             loading = false
             noMore = false
-            subs = []
+            var sopts: [SubOption] = []
+            let sraw = s.str("subs")
+            if let sd = sraw.data(using: .utf8), let so = try? JSONSerialization.jsonObject(with: sd) as? [String: Any],
+               let sarr = so["搜索"] as? [[String: Any]] {
+                for it in sarr {
+                    if let t = it["t"] as? String, let v = it["v"] as? String { sopts.append(SubOption(title: t, value: v)) }
+                }
+            }
+            subs = sopts
             selectedSub = 0
-            currentSub = ""
+            currentSub = sopts.first?.value ?? ""
             return
         }
         searchMode = false
@@ -1402,10 +1442,31 @@ final class SubSourceModel: ObservableObject {
     }
 
     func selectSub(_ idx: Int) {
-        guard let s = source, let ch = currentChannel, !searchMode, idx >= 0, idx < subs.count else { return }
+        guard let s = source, let ch = currentChannel, idx >= 0, idx < subs.count else { return }
         selectedSub = idx
         currentSub = subs[idx].value
         let subVal = currentSub
+        if searchMode {
+            let kw = lastKeyword
+            guard !kw.isEmpty else { return }
+            token += 1
+            let my = token
+            page = 1
+            loading = true
+            error = ""
+            items = []
+            noMore = false
+            DispatchQueue.global(qos: .userInitiated).async {
+                let list = SubParser(s).search(keyword: kw, page: 1, sub: subVal)
+                DispatchQueue.main.async {
+                    guard my == self.token else { return }
+                    self.items = list
+                    self.loading = false
+                    if list.isEmpty { self.error = "没有搜索结果" }
+                }
+            }
+            return
+        }
         token += 1
         let my = token
         page = 1
@@ -1437,8 +1498,9 @@ final class SubSourceModel: ObservableObject {
         error = ""
         items = []
         noMore = false
+        let subVal = currentSub
         DispatchQueue.global(qos: .userInitiated).async {
-            let list = SubParser(s).search(keyword: k, page: 1)
+            let list = SubParser(s).search(keyword: k, page: 1, sub: subVal)
             DispatchQueue.main.async {
                 guard my == self.token else { return }
                 self.items = list
@@ -1457,8 +1519,9 @@ final class SubSourceModel: ObservableObject {
             let my = token
             loading = true
             let next = page + 1
+            let subVal = currentSub
             DispatchQueue.global(qos: .userInitiated).async {
-                let more = SubParser(s).search(keyword: kw, page: next)
+                let more = SubParser(s).search(keyword: kw, page: next, sub: subVal)
                 DispatchQueue.main.async {
                     guard my == self.token else { return }
                     let links = Set(self.items.map { $0.link })
@@ -1525,7 +1588,7 @@ struct SubSourceView: View {
                 }
                 Divider()
             }
-            if !model.subs.isEmpty && !model.searchMode {
+            if !model.subs.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(Array(model.subs.enumerated()), id: \.offset) { idx, sub in
