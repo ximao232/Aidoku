@@ -923,7 +923,7 @@ final class SubParser {
         if r.code < 200 || r.code >= 400 {
             return ([], "站点返回 HTTP \(r.code)")
         }
-        let items = parseArticles(html: r.text, baseUrl: url, page: page)
+        let items = parseArticles(html: r.text, baseUrl: urlPart, page: page)
         if items.isEmpty { return ([], "列表为空（HTTP \(r.code)，解析 0 条）") }
         return (items, nil)
     }
@@ -1011,6 +1011,12 @@ final class SubParser {
 
     /// 西瓜类播放页会在 HTML 内嵌 `var D = {...}` 配置；这里直接调用它的 playback 接口拿 m3u8
     static func directPlayback(html: String, episode: Int, headers: [String: String]) -> String? {
+        if let re = try? NSRegularExpression(pattern: "https?://[^\"'\\s<>]+?\\.(?:m3u8|mp4)[^\"'\\s<>]*") {
+            let ns = html as NSString
+            if let m = re.firstMatch(in: html, range: NSRange(location: 0, length: ns.length)) {
+                return ns.substring(with: m.range)
+            }
+        }
         guard let r = html.range(of: "var D = "),
               let data = SubParser.extractJSONObject(String(html[r.upperBound...])),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
@@ -1376,8 +1382,8 @@ final class SubSourceModel: ObservableObject {
             let chs = SubParser(s).channels()
             DispatchQueue.main.async {
                 var all = chs
-                if !s.str("searchUrl").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !all.isEmpty {
-                    all.insert(SubChannel(title: "搜索", template: "", url: ""), at: 1)
+                if !s.str("searchUrl").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    all.insert(SubChannel(title: "搜索", template: "", url: ""), at: all.isEmpty ? 0 : 1)
                 }
                 self.channels = all
                 self.loading = false
@@ -1544,6 +1550,11 @@ final class SubSourceModel: ObservableObject {
             DispatchQueue.main.async {
                 guard my == self.token else { return }
                 let links = Set(self.items.map { $0.link })
+                if let err = res.error, !err.isEmpty {
+                    self.loading = false
+                    self.error = err
+                    return
+                }
                 let added = res.items.filter { !links.contains($0.link) }
                 self.page = next
                 self.items.append(contentsOf: added)
@@ -2536,8 +2547,8 @@ final class SubRelayServer {
         do {
             let l = try NWListener(using: .tcp)
             l.newConnectionHandler = { [weak self] conn in self?.handle(conn) }
-            l.stateUpdateHandler = { st in
-                guard case .ready = st, let p = l.port?.rawValue else { return }
+            l.stateUpdateHandler = { [weak l] st in
+                guard case .ready = st, let p = l?.port?.rawValue else { return }
                 DispatchQueue.main.async { ready(p) }
             }
             l.start(queue: queue)
@@ -2645,6 +2656,7 @@ final class SubFavStore: ObservableObject {
 
 struct SubFavView: View {
     @ObservedObject var store = SubFavStore.shared
+    @ObservedObject var sources = SubStore.shared
 
     var body: some View {
         NavigationView {
@@ -2653,7 +2665,7 @@ struct SubFavView: View {
                     Text("还没有收藏，点进视频详情按「收藏」").foregroundColor(.secondary)
                 }
                 ForEach(store.items) { f in
-                    if let src = SubStore.shared.sources.first(where: { $0.sourceUrl == f.sourceUrl }) {
+                    if let src = sources.sources.first(where: { $0.sourceUrl == f.sourceUrl }) {
                         NavigationLink {
                             SubDetailView(source: src, item: SubArticle(title: f.title, link: f.link, image: f.image, pubDate: "", desc: f.desc))
                         } label: {
@@ -2664,7 +2676,7 @@ struct SubFavView: View {
                     }
                 }
                 .onDelete { idx in
-                    for i in idx { store.remove(store.items[i]) }
+                    for i in idx.sorted(by: >) { store.remove(store.items[i]) }
                 }
             }
             .listStyle(.insetGrouped)
@@ -2677,7 +2689,7 @@ struct SubFavView: View {
         var decodeJS = ""
         var headers: [String: String] = [:]
         var xorKey = 0
-        if let src = SubStore.shared.sources.first(where: { $0.sourceUrl == f.sourceUrl }) {
+        if let src = sources.sources.first(where: { $0.sourceUrl == f.sourceUrl }) {
             decodeJS = src.str("coverDecodeJs")
             headers = SubParser.defaultHeaders(src)
             xorKey = Int(src.str("coverXor")) ?? 0
