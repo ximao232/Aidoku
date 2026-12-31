@@ -1,4 +1,4 @@
-﻿workflows:
+workflows:
   ios-unsigned:
     name: Aidoku SubVideo (unsigned)
     max_build_duration: 60
@@ -23,3 +23,45 @@
           ls -la Aidoku-SubVideo.ipa
     artifacts:
       - Aidoku-SubVideo.ipa
+
+  douduo-ios15:
+    name: DouDuo iOS15 (unsigned)
+    max_build_duration: 120
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+    scripts:
+      - name: Fetch DouDuo-iPhone source
+        script: |
+          set -e
+          rm -rf douduo
+          git clone --depth 1 https://github.com/xiaofeifei996/DouDuo-iPhone.git douduo
+          cd douduo
+          git log -1 --oneline
+      - name: Fetch VLCKit + xcodegen
+        script: |
+          set -e
+          cd douduo
+          sh scripts/fetch-vlckit.sh
+          brew install xcodegen || true
+          xcodegen generate
+      - name: Build
+        script: |
+          set -e
+          cd douduo
+          set -o pipefail
+          xcodebuild -project DouDuo.xcodeproj -scheme DouDuo -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build > build.log 2>&1 || { echo '--- build errors ---'; grep -E '(error|fatal error):' build.log | sort -u | head -80; tail -30 build.log; exit 1; }
+          tail -3 build.log
+      - name: Package IPA
+        script: |
+          set -e
+          cd douduo
+          APP=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -1)
+          ls -la "$APP" | head -3
+          rm -rf Payload DouDuo-iOS15.ipa
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -r -q DouDuo-iOS15.ipa Payload
+          ls -la DouDuo-iOS15.ipa
+    artifacts:
+      - douduo/DouDuo-iOS15.ipa
