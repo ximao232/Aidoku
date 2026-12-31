@@ -142,7 +142,7 @@ extension WasmNet {
 
         guard let request = modifyRequest(urlRequest) else { return nil }
 
-        URLSession.shared.dataTask(with: request) { data, response, error in
+        WasmNetInsecureSession.dataTask(with: request) { data, response, error in
             self.incrementRequest()
 
             let headers = ((response as? HTTPURLResponse)?.allHeaderFields as? [String: String]) ?? [:]
@@ -360,3 +360,16 @@ extension WasmNet {
         }
     }
 }
+
+
+final class WasmNetTrustDelegate: NSObject, URLSessionDelegate {
+    func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge, completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust, let trust = challenge.protectionSpace.serverTrust {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+        } else {
+            completionHandler(.performDefaultHandling, nil)
+        }
+    }
+}
+
+let WasmNetInsecureSession = URLSession(configuration: .default, delegate: WasmNetTrustDelegate(), delegateQueue: nil)
