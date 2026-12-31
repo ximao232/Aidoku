@@ -65,3 +65,32 @@ workflows:
           ls -la DouDuo-iOS15.ipa
     artifacts:
       - douduo/DouDuo-iOS15.ipa
+
+  litedouyin-ios15:
+    name: LiteDouyin iOS15 (unsigned)
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+    scripts:
+      - name: Build
+        script: |
+          set -e
+          cd wdouyin
+          brew install xcodegen || true
+          xcodegen generate
+          xcodebuild -project LiteDouyin.xcodeproj -scheme LiteDouyin -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build > build.log 2>&1 || { echo '--- errors ---'; grep -E '(error|fatal error):' build.log | sort -u | head -40; tail -20 build.log; exit 1; }
+          tail -3 build.log
+      - name: Package IPA
+        script: |
+          set -e
+          cd wdouyin
+          APP=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -1)
+          ls -la "$APP" | head -3
+          rm -rf Payload LiteDouyin-iOS15.ipa
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -r -q LiteDouyin-iOS15.ipa Payload
+          ls -la LiteDouyin-iOS15.ipa
+    artifacts:
+      - wdouyin/LiteDouyin-iOS15.ipa
