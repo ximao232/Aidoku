@@ -40,8 +40,9 @@ struct SubImportView: View {
                             }
                         }
                         Button("确认导入") {
+                            let totalIn = found.count
                             let n = store.add(found)
-                            message = "已导入 \(n) 个新订阅源（共 \(store.sources.count) 个）"
+                            message = "已导入/更新 \(totalIn) 个订阅源（其中新源 \(n) 个，现共 \(store.sources.count) 个）"
                             found = []
                         }
                     }
@@ -59,48 +60,20 @@ struct SubImportView: View {
         loading = true
         message = "读取中…"
         DispatchQueue.global(qos: .userInitiated).async {
-            var candidates: [String] = []
-            // raw.githubusercontent.com 在国内慢/常被重置，优先自动用 jsDelivr 镜像（通用规则）
-            if let parts = SubImportView.rawToJsDelivr(u) {
-                candidates.append(parts)
-            }
-            candidates.append(u)
-            var lastErr = ""
-            for cand in candidates {
-                let r = SubHTTP.fetch(cand, timeout: 25)
-                if let r = r, r.code >= 200, r.code < 400, !r.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    let parsed = SubImporter.parse(data: r.text.data(using: .utf8) ?? Data())
-                    if !parsed.isEmpty {
-                        WasmDiag.shared.log("IMPORT", "成功 \(WasmDiag.shortURL(cand)) 解析 \(parsed.count) 源")
-                        DispatchQueue.main.async {
-                            self.loading = false
-                            self.parse(r.text)
-                        }
-                        return
-                    }
-                    lastErr = "返回内容不是有效的 Legado 订阅源 JSON"
-                } else {
-                    lastErr = "HTTP \(r?.code ?? 0) \(r?.error ?? "")"
-                }
-            }
-            WasmDiag.shared.log("IMPORT", "失败 \(WasmDiag.shortURL(u)) \(lastErr)")
+            let res = SubImporter.fetchRemote(from: u)
             DispatchQueue.main.async {
                 self.loading = false
-                self.message = "读取失败：\(lastErr)（可稍后重试，或粘贴 JSON 内容直接导入）"
+                if !res.sources.isEmpty {
+                    var withRepo = res.sources
+                    for k in 0..<withRepo.count { withRepo[k].sourceRepoUrl = res.usedUrl }
+                    self.found = withRepo
+                    self.message = "解析成功，确认后导入（已记录来源地址，支持以后一键更新）"
+                } else {
+                    self.message = "读取失败：\(res.error ?? "未知")"
+                    self.found = []
+                }
             }
         }
-    }
-
-    private static func rawToJsDelivr(_ u: String) -> String? {
-        guard let url = URL(string: u), url.host == "raw.githubusercontent.com" else { return nil }
-        let parts = url.path.split(separator: "/").map(String.init)
-        // path: /owner/repo/ref/dir/file.json
-        guard parts.count >= 4 else { return nil }
-        let owner = parts[0]
-        let repo = parts[1]
-        let ref = parts[2]
-        let rest = parts.dropFirst(3).joined(separator: "/")
-        return "https://cdn.jsdelivr.net/gh/\(owner)/\(repo)@\(ref)/\(rest)"
     }
 
     private func importClipboard() {

@@ -13,6 +13,7 @@ final class WasmDiag: ObservableObject {
     private let maxCount = 500
     private var lines: [String] = []
     private var lastNotify = Date.distantPast
+    private var sysLogEnabled = false
 
     private static let tsFmt: DateFormatter = {
         let f = DateFormatter()
@@ -38,7 +39,10 @@ final class WasmDiag: ObservableObject {
         }
         let snapshot = lines
         lock.unlock()
-        NSLog("%@", line)
+        lock.lock()
+        let doSys = sysLogEnabled
+        lock.unlock()
+        if doSys { NSLog("%@", line) }
         if shouldNotify {
             DispatchQueue.main.async { [weak self] in
                 self?.entries = snapshot
@@ -50,6 +54,18 @@ final class WasmDiag: ObservableObject {
         lock.lock()
         defer { lock.unlock() }
         return lines
+    }
+
+    func setSystemLog(_ on: Bool) {
+        lock.lock()
+        sysLogEnabled = on
+        lock.unlock()
+    }
+
+    func isSystemLogEnabled() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return sysLogEnabled
     }
 
     func clear() {

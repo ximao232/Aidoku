@@ -71,6 +71,7 @@ struct SubSource: Codable, Identifiable, Equatable {
     var enabled: Bool
     var pinned: Bool? = nil
     var note: String? = nil
+    var sourceRepoUrl: String? = nil
 
     var id: String { sourceUrl }
 
@@ -129,8 +130,13 @@ final class SubStore: ObservableObject {
     func add(_ list: [SubSource]) -> Int {
         var added = 0
         for var s in list {
+            SubSourceCache.shared.remove(s.sourceUrl)
             if let i = sources.firstIndex(where: { $0.sourceUrl == s.sourceUrl }) {
                 s.enabled = sources[i].enabled
+                s.pinned = sources[i].pinned
+                s.note = sources[i].note
+                if !sources[i].sourceGroup.isEmpty { s.sourceGroup = sources[i].sourceGroup }
+                if s.sourceRepoUrl == nil { s.sourceRepoUrl = sources[i].sourceRepoUrl }
                 sources[i] = s
             } else {
                 sources.append(s)
@@ -139,6 +145,18 @@ final class SubStore: ObservableObject {
         }
         save()
         return added
+    }
+
+    func setGroup(_ s: SubSource, _ group: String) {
+        guard let i = sources.firstIndex(where: { $0.sourceUrl == s.sourceUrl }) else { return }
+        sources[i].sourceGroup = group
+        save()
+    }
+
+    func remove(sourceUrl: String) {
+        SubSourceCache.shared.remove(sourceUrl)
+        sources.removeAll { $0.sourceUrl == sourceUrl }
+        save()
     }
 
     func remove(at offsets: IndexSet) {
@@ -198,10 +216,38 @@ enum SubImporter {
         }
         return out
     }
+
+    static func rawToJsDelivr(_ u: String) -> String? {
+        guard let url = URL(string: u), url.host == "raw.githubusercontent.com" else { return nil }
+        let parts = url.path.split(separator: "/").map(String.init)
+        guard parts.count >= 4 else { return nil }
+        return "https://cdn.jsdelivr.net/gh/\(parts[0])/\(parts[1])@\(parts[2])/" + parts.dropFirst(3).joined(separator: "/")
+    }
+
+    static func fetchRemote(from u: String) -> (sources: [SubSource], usedUrl: String, error: String?) {
+        var candidates: [String] = []
+        if let mirror = rawToJsDelivr(u) { candidates.append(mirror) }
+        candidates.append(u)
+        var lastErr = "未知错误"
+        for cand in candidates {
+            let r = SubHTTP.fetch(cand, timeout: 25)
+            if let r = r, r.code >= 200, r.code < 400 {
+                let list = SubImporter.parse(data: r.data)
+                if !list.isEmpty {
+                    WasmDiag.shared.log("IMPORT", "成功 \(WasmDiag.shortURL(cand)) 解析 \(list.count) 源")
+                    return (list, cand, nil)
+                }
+                lastErr = "返回内容不是有效的订阅源 JSON"
+            } else {
+                lastErr = "HTTP \(r?.code ?? 0) \(r?.error ?? "")"
+            }
+        }
+        WasmDiag.shared.log("IMPORT", "失败 \(WasmDiag.shortURL(u)) \(lastErr)")
+        return ([], u, lastErr)
+    }
 }
 
 // ---------- HTTP ----------
-
 
 struct SubChannel: Identifiable {
     let id = UUID()
@@ -221,13 +267,15 @@ struct SubArticle: Identifiable {
 
 
 final class SubSourceCache {
+    struct Entry { let raw: String; let dict: [String: Any] }
     static let shared = SubSourceCache()
-    private var cache: [String: [String: Any]] = [:]
+    private var cache: [String: Entry] = [:]
     private let lock = NSLock()
 
     func dict(_ url: String, _ raw: String) -> [String: Any] {
         lock.lock()
-        if let d = cache[url] {
+        if let e = cache[url], e.raw == raw {
+            let d = e.dict
             lock.unlock()
             return d
         }
@@ -235,12 +283,18 @@ final class SubSourceCache {
         guard let data = raw.data(using: .utf8),
               let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
         lock.lock()
-        cache[url] = o
+        cache[url] = Entry(raw: raw, dict: o)
+        if cache.count > 64 { cache.removeAll(keepingCapacity: true) }
         lock.unlock()
         return o
     }
-}
 
+    func remove(_ url: String) {
+        lock.lock()
+        cache.removeValue(forKey: url)
+        lock.unlock()
+    }
+}
 
 struct SubFavItem: Codable, Identifiable {
     var id: String

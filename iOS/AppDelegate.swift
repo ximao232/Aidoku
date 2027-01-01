@@ -136,7 +136,8 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
             let dataCache = try? DataCache(name: "xyz.skitty.Aidoku.datacache") // disk cache
             let imageCache = Nuke.ImageCache() // memory cache
             dataCache?.sizeLimit = 500 * 1024 * 1024
-            imageCache.costLimit = 100 * 1024 * 1024
+            imageCache.costLimit = 60 * 1024 * 1024
+            imageCache.countLimit = 200
             $0.dataCache = dataCache
             $0.imageCache = imageCache
             $0.dataLoader = CombinedImageLoader(inner: dataLoader)
@@ -145,6 +146,10 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         }
 
         ImagePipeline.shared = pipeline
+        ImageDecoderRegistry.shared.register { context -> (any ImageDecoding)? in
+            guard context.isCompleted else { return nil }
+            return UniversalImageDecoder(urlString: context.request.url?.absoluteString)
+        }
 
         // migrate history to 0.6 format
         if UserDefaults.standard.string(forKey: "currentVersion") == "0.5" {

@@ -160,12 +160,34 @@ class SourceTableViewCell: UITableViewCell {
 
         getButton.isHidden = info.externalInfo == nil
 
-        // load icon
-        if let iconUrl = info.iconUrl {
-            Task {
-                await loadIcon(url: iconUrl)
-            }
+        // 源图标统一显示线条符号（不联网下载源 favicon，省电干净）
+        imageTask?.cancel()
+        showSymbolIcon()
+    }
+
+    private var symbolLabel: UILabel?
+
+    private func showSymbolIcon() {
+        iconView.image = nil
+        iconView.backgroundColor = .clear
+        if symbolLabel == nil {
+            let lb = UILabel()
+            lb.textAlignment = .center
+            lb.font = UIFont.systemFont(ofSize: 24, weight: .regular)
+            lb.textColor = .systemGray
+            iconView.addSubview(lb)
+            lb.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                lb.centerXAnchor.constraint(equalTo: iconView.centerXAnchor),
+                lb.centerYAnchor.constraint(equalTo: iconView.centerYAnchor),
+                lb.widthAnchor.constraint(equalTo: iconView.widthAnchor),
+                lb.heightAnchor.constraint(equalTo: iconView.heightAnchor)
+            ])
+            symbolLabel = lb
         }
+        let s = (UserDefaults.standard.string(forKey: "sub.sourceSymbol") ?? "").trimmingCharacters(in: .whitespaces)
+        symbolLabel?.text = s.isEmpty ? "◈" : s
+        symbolLabel?.isHidden = false
     }
 
     private func loadIcon(url: URL) async {

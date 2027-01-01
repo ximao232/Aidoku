@@ -226,7 +226,56 @@ final class SubSourceModel: ObservableObject {
 struct SubSourceView: View {
     let source: SubSource
     @StateObject private var model = SubSourceModel()
+    @ObservedObject var layout = SubLayoutSettings.shared
     @State private var searchText = ""
+    @State private var localFilter = ""
+
+    private var isGrid: Bool {
+        layout.mode(for: source.sourceUrl) == "grid"
+    }
+
+    private var shownItems: [SubArticle] {
+        let k = localFilter.trimmingCharacters(in: .whitespaces)
+        if k.isEmpty { return model.items }
+        return model.items.filter {
+            $0.title.range(of: k, options: .caseInsensitive) != nil ||
+            $0.desc.range(of: k, options: .caseInsensitive) != nil
+        }
+    }
+
+    private var cardColumns: [GridItem] {
+        [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
+    }
+
+    private func card(for item: SubArticle) -> SubVideoCard {
+        let subText = item.desc.isEmpty ? item.pubDate : item.desc
+        return SubVideoCard(
+            image: item.image,
+            decodeJS: source.str("coverDecodeJs"),
+            headers: SubParser.defaultHeaders(source),
+            xorKey: Int(source.str("coverXor")) ?? 0,
+            title: item.title,
+            subtitle: subText
+        )
+    }
+
+    private var footerView: some View {
+        Group {
+            if let ch = model.currentChannel {
+                if model.noMore {
+                    Text("没有更多了").font(.caption).foregroundColor(.secondary).padding()
+                } else {
+                    ZStack {
+                        Text("上拉加载更多").font(.caption).foregroundColor(.secondary)
+                        if model.loading { ProgressView() }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding()
+                    .onAppear { model.loadMore(ch) }
+                }
+            }
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -245,7 +294,7 @@ struct SubSourceView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(model.channels) { ch in
-                            Button(ch.title) { model.select(ch) }
+                            Button(ch.title) { model.select(ch); localFilter = "" }
                                 .font(.subheadline)
                                 .padding(.horizontal, 10).padding(.vertical, 6)
                                 .background(model.currentChannel?.id == ch.id ? Color.pink : Color.gray.opacity(0.2))
@@ -260,7 +309,7 @@ struct SubSourceView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(Array(model.subs.enumerated()), id: \.offset) { idx, sub in
-                            Button(sub.title) { model.selectSub(idx) }
+                            Button(sub.title) { model.selectSub(idx); localFilter = "" }
                                 .font(.footnote)
                                 .padding(.horizontal, 10).padding(.vertical, 5)
                                 .background(model.selectedSub == idx ? Color.pink.opacity(0.85) : Color.gray.opacity(0.15))
@@ -271,14 +320,44 @@ struct SubSourceView: View {
                 }
                 Divider()
             }
+            if !model.items.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "line.3.horizontal.decrease.circle").font(.caption).foregroundColor(.secondary)
+                    TextField("本页快速筛选（不联网）", text: $localFilter).font(.footnote)
+                    if !localFilter.isEmpty {
+                        Button("清空") { localFilter = "" }.font(.caption)
+                    }
+                }
+                .padding(.horizontal).padding(.vertical, 5)
+                .background(Color.gray.opacity(0.06))
+                Divider()
+            }
             if model.loading && model.items.isEmpty {
                 Spacer(); ProgressView("加载中…"); Spacer()
             } else if model.items.isEmpty {
-                Spacer(); Text(model.error.isEmpty ? "暂无内容" : model.error).foregroundColor(.secondary); Spacer()
+                Spacer(); Text(model.error.isEmpty ? "暂无内容" : model.error).foregroundColor(.secondary).padding(); Spacer()
+            } else if shownItems.isEmpty {
+                Spacer(); Text("本页没有标题包含「\(localFilter)」的条目").foregroundColor(.secondary); Spacer()
+            } else if isGrid {
+                ScrollView {
+                    VStack(spacing: 8) {
+                        LazyVGrid(columns: cardColumns, spacing: 10) {
+                            ForEach(shownItems) { item in
+                                NavigationLink(destination: SubDetailView(source: source, item: item)) {
+                                    card(for: item)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.top, 8)
+                        footerView
+                    }
+                }
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 12) {
-                        ForEach(model.items) { item in
+                        ForEach(shownItems) { item in
                             NavigationLink(destination: SubDetailView(source: source, item: item)) {
                                 HStack(spacing: 10) {
                                     SubRemoteImage(
@@ -297,25 +376,20 @@ struct SubSourceView: View {
                             }
                             Divider().padding(.leading)
                         }
-                        if let ch = model.currentChannel {
-                            if model.noMore {
-                                Text("没有更多了").font(.caption).foregroundColor(.secondary).padding()
-                            } else {
-                                ZStack {
-                                    Text("上拉加载更多").font(.caption).foregroundColor(.secondary)
-                                    if model.loading { ProgressView() }
-                                }
-                                .frame(maxWidth: .infinity)
-                                .padding()
-                                .onAppear { model.loadMore(ch) }
-                            }
-                        }
+                        footerView
                     }
                 }
             }
         }
         .navigationTitle(SubText.noEmoji(source.sourceName))
         .navigationBarTitleDisplayMode(.inline)
+        .navigationBarItems(trailing:
+            Button {
+                layout.toggleFor(source.sourceUrl)
+            } label: {
+                Image(systemName: isGrid ? "square.grid.2x2" : "list.bullet")
+            }
+        )
         .onAppear { model.start(source) }
     }
 }

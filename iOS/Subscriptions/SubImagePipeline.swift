@@ -9,6 +9,7 @@ import JavaScriptCore
 import SwiftSoup
 import CommonCrypto
 import Nuke
+import ImageIO
 import Network
 import Security
 import Compression
@@ -22,6 +23,16 @@ enum ImageTransform {
               let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
               let algo = o["algo"] as? String else { return raw }
         switch algo {
+        case "aes-cbc-hex":
+            guard let kh = o["keyHex"] as? String, let ivh = o["ivHex"] as? String,
+                  let kb = hexBytes(kh), let ivb = hexBytes(ivh) else { return raw }
+            if let dec = aesCBCData(raw, key: kb, iv: ivb) {
+                if UIImage(data: dec) != nil { return dec }
+                let txt = String(data: dec, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if let b = Data(base64Encoded: txt, options: .ignoreUnknownCharacters), UIImage(data: b) != nil { return b }
+                return dec
+            }
+            return raw
         case "aes-cbc-b64", "aes-cbc":
             guard let k = o["key"] as? String, let iv = o["iv"] as? String else { return raw }
             guard let dec = SubCrypto.aesCBC(raw, key: k, iv: iv, decrypt: true, padding: true)
@@ -44,6 +55,47 @@ enum ImageTransform {
         default:
             return raw
         }
+    }
+
+    private static func hexBytes(_ s: String) -> Data? {
+        let clean = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard clean.count % 2 == 0, !clean.isEmpty else { return nil }
+        var out = Data()
+        out.reserveCapacity(clean.count / 2)
+        var idx = clean.startIndex
+        while idx < clean.endIndex {
+            let next = clean.index(idx, offsetBy: 2, limitedBy: clean.endIndex) ?? clean.endIndex
+            guard let b = UInt8(clean[idx..<next], radix: 16) else { return nil }
+            out.append(b)
+            idx = next
+        }
+        return out
+    }
+
+    private static func aesCBCData(_ data: Data, key: Data, iv: Data) -> Data? {
+        guard !data.isEmpty, data.count % 16 == 0, iv.count == 16 else { return nil }
+        for opt in [CCOptions(kCCOptionPKCS7Padding), CCOptions(0)] {
+            var out = Data(count: data.count + 32)
+            var outLen = 0
+            let status = out.withUnsafeMutableBytes { dst -> Int32 in
+                guard let db = dst.baseAddress else { return -1 }
+                return data.withUnsafeBytes { sb in
+                    guard let sbp = sb.baseAddress else { return -1 }
+                    return key.withUnsafeBytes { kb in
+                        guard let kbp = kb.baseAddress else { return -1 }
+                        return iv.withUnsafeBytes { ivb in
+                            guard let ivbp = ivb.baseAddress else { return -1 }
+                            return CCCrypt(CCOperation(kCCDecrypt), CCAlgorithm(kCCAlgorithmAES), opt, kbp, key.count, ivbp, sbp, data.count, db, out.count, &outLen)
+                        }
+                    }
+                }
+            }
+            if status == kCCSuccess, outLen > 0 {
+                out.count = outLen
+                return out
+            }
+        }
+        return nil
     }
 }
 
@@ -316,6 +368,7 @@ final class CombinedImageLoader: DataLoading, @unchecked Sendable {
                 // HTTP 4xx/5xx 属于服务端明确拒绝，不重发；只有 NSURLErrorDomain（超时/连接/TLS/协议错误）才切 h1.1 兜底
                 let isTransportError = ((error as NSError?)?.domain == NSURLErrorDomain)
                 guard isTransportError else {
+                    WasmDiag.shared.log("IMG-ERR", "漫画图失败 \(WasmDiag.shortURL(st.request.url?.absoluteString ?? "", maxLen: 70)) err=\(error?.localizedDescription ?? "状态错误")")
                     st.finishFailed(buffer: st.buffer, response: st.resp, error: error ?? NSError(domain: NSURLErrorDomain, code: -1))
                     return
                 }
@@ -327,6 +380,7 @@ final class CombinedImageLoader: DataLoading, @unchecked Sendable {
                     if let resp2 {
                         st.finish(buffer: data2, response: resp2, error: err2)
                     } else {
+                        WasmDiag.shared.log("IMG-FB", "h1.1无响应 \(WasmDiag.shortURL(st.request.url?.absoluteString ?? "", maxLen: 60)) \(String(describing: err2?.localizedDescription))")
                         st.completion(error ?? err2)
                     }
                 }
@@ -354,5 +408,30 @@ final class CombinedImageLoader: DataLoading, @unchecked Sendable {
         let b = Box(inner: inner, request: request, didReceiveData: didReceiveData, completion: completion)
         b.start()
         return b
+    }
+}
+
+// ---------- 通用图片解码器（注册到 ImageDecoderRegistry，覆盖所有漫画源封面与阅读页；支持 ImageIO WebP 兜底与失败日志） ----------
+
+struct UniversalImageDecoder: ImageDecoding {
+    let urlString: String?
+
+    func decode(_ data: Data) throws -> ImageContainer {
+        // 动图 GIF 交给默认解码器处理帧动画
+        if data.starts(with: [0x47, 0x49, 0x46, 0x38]) {
+            return try ImageDecoders.Default().decode(data)
+        }
+        if let img = UIImage(data: data) {
+            return ImageContainer(image: img)
+        }
+        if let src = CGImageSourceCreateWithData(data as CFData, nil) {
+            let opts = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+            if let cg = CGImageSourceCreateImageAtIndex(src, 0, opts) {
+                return ImageContainer(image: UIImage(cgImage: cg, scale: UIScreen.main.scale, orientation: .up))
+            }
+        }
+        let headHex = data.prefix(8).map { String(format: "%02x", $0) }.joined()
+        WasmDiag.shared.log("IMG-DEC", "图片解码失败 bytes=\(data.count) head=\(headHex) \(WasmDiag.shortURL(urlString ?? "", maxLen: 65))")
+        throw ImageDecodingError.unknown
     }
 }

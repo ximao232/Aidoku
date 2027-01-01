@@ -466,9 +466,12 @@ final class SubPlayerModel: NSObject, ObservableObject, WKScriptMessageHandler, 
     }
 
     private func stopWeb() {
+        timeoutWork?.cancel()
+        timeoutWork = nil
         webView?.stopLoading()
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "subsniff")
         webView?.navigationDelegate = nil
+        webView?.removeFromSuperview()
         webView = nil
     }
 
@@ -490,6 +493,12 @@ final class SubPlayerModel: NSObject, ObservableObject, WKScriptMessageHandler, 
         let ct = CMTime(seconds: max(0, t), preferredTimescale: 600)
         player.seek(to: ct, toleranceBefore: .zero, toleranceAfter: .zero)
         position = t
+    }
+
+    func seekBy(_ delta: Double) {
+        var t = max(0, position + delta)
+        if duration > 0 { t = min(duration, t) }
+        seek(t)
     }
 
     func stop() {
@@ -724,8 +733,14 @@ struct SubPlayerScreen: View {
                 )
             }
             .frame(height: 22)
-            HStack {
+            HStack(spacing: 8) {
                 Text(SubTime.fmt(dragging ? dragValue : model.position)).font(.caption).foregroundColor(.white)
+                Button("-10s") { model.seekBy(-10); scheduleHide() }
+                    .font(.caption.weight(.medium)).foregroundColor(.white)
+                    .padding(.horizontal, 6).padding(.vertical, 2).background(Color.white.opacity(0.2)).cornerRadius(6)
+                Button("+10s") { model.seekBy(10); scheduleHide() }
+                    .font(.caption.weight(.medium)).foregroundColor(.white)
+                    .padding(.horizontal, 6).padding(.vertical, 2).background(Color.white.opacity(0.2)).cornerRadius(6)
                 Spacer()
                 Text(SubTime.fmt(model.duration)).font(.caption).foregroundColor(.white)
             }

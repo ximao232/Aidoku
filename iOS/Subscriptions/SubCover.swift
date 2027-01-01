@@ -2,16 +2,8 @@
 import Foundation
 import SwiftUI
 import UIKit
-import Combine
-import WebKit
-import AVFoundation
-import JavaScriptCore
-import SwiftSoup
+import ImageIO
 import CommonCrypto
-import Nuke
-import Network
-import Security
-import Compression
 
 struct SubRemoteImage: View {
     let url: String
@@ -28,7 +20,7 @@ struct SubRemoteImage: View {
                 Image(uiImage: img).resizable().scaledToFill()
             } else {
                 ZStack {
-                    Color.gray.opacity(0.25)
+                    Color.gray.opacity(0.2)
                     VStack(spacing: 2) {
                         Image(systemName: "photo").font(.caption).foregroundColor(.secondary)
                         if !reason.isEmpty {
@@ -67,18 +59,94 @@ struct SubRemoteImage: View {
 enum SubCover {
     private static let memCache: NSCache<NSString, UIImage> = {
         let c = NSCache<NSString, UIImage>()
-        c.countLimit = 250
+        c.countLimit = 160
         return c
     }()
     private static let reasonLock = NSLock()
     private static var reasons: [String: String] = [:]
+    private static let ioQueue = DispatchQueue(label: "subcover.disk", qos: .utility)
+
+    private static var diskDir: URL? {
+        guard let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
+        let dir = base.appendingPathComponent("SubCoverCache", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private static func sha256Hex(_ s: String) -> String {
+        let bytes = Array(s.utf8)
+        var digest = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
+        CC_SHA256(bytes, CC_LONG(bytes.count), &digest)
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func diskFile(for key: String) -> URL? {
+        diskDir?.appendingPathComponent(sha256Hex(key) + ".jpg")
+    }
 
     static func cacheKey(_ url: String, _ decodeJS: String, _ xorKey: Int) -> String {
         "\(xorKey)|\(decodeJS)|\(url)"
     }
+
     static func cached(url: String, decodeJS: String, xorKey: Int) -> UIImage? {
-        memCache.object(forKey: cacheKey(url, decodeJS, xorKey) as NSString)
+        let key = cacheKey(url, decodeJS, xorKey)
+        if let m = memCache.object(forKey: key as NSString) { return m }
+        if let f = diskFile(for: key), let d = try? Data(contentsOf: f), let im = UIImage(data: d) {
+            memCache.setObject(im, forKey: key as NSString)
+            return im
+        }
+        return nil
     }
+
+    // 把解密后的图片用 ImageIO 缩到最大 720px（保护 iPhone 7 内存，同时详情页也够清晰），存内存与磁盘
+    private static func downsample(_ data: Data) -> (UIImage, Data)? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 720,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+        let im = UIImage(cgImage: cg)
+        guard let jpg = im.jpegData(compressionQuality: 0.86) else { return (im, data) }
+        return (im, jpg)
+    }
+
+    private static func saveCache(_ rawDecData: Data, fallbackImg: UIImage, key: String) -> UIImage {
+        if let (thumb, jpg) = downsample(rawDecData) {
+            memCache.setObject(thumb, forKey: key as NSString)
+            if let f = diskFile(for: key) {
+                ioQueue.async {
+                    try? jpg.write(to: f, options: .atomic)
+                    trimDiskIfNeeded()
+                }
+            }
+            return thumb
+        }
+        memCache.setObject(fallbackImg, forKey: key as NSString)
+        return fallbackImg
+    }
+
+    private static var saveCounter = 0
+    private static func trimDiskIfNeeded() {
+        saveCounter += 1
+        guard saveCounter % 20 == 0, let dir = diskDir else { return }
+        guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey]) else { return }
+        var total: Int64 = 0
+        var info: [(URL, Int64, Date)] = []
+        for u in files {
+            let v = try? u.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let sz = Int64(v?.fileSize ?? 0)
+            total += sz
+            info.append((u, sz, v?.contentModificationDate ?? Date.distantPast))
+        }
+        guard total > 120 * 1024 * 1024 else { return }
+        for (u, _, _) in info.sorted(by: { $0.2 < $1.2 }).prefix(info.count / 3) {
+            try? FileManager.default.removeItem(at: u)
+        }
+    }
+
     static func reason(for key: String) -> String {
         reasonLock.lock(); defer { reasonLock.unlock() }
         return reasons[key] ?? "图片加载失败"
@@ -101,12 +169,11 @@ enum SubCover {
         return nil
     }
 
-    // 通用：真正执行 coverDecodeJs（Legado 形式：输入原始字节 b64，JS 输出 base64 / dataURL / 字节数组）
     private static func evalDecodeJS(_ js: String, raw: Data) -> UIImage? {
         let t = js.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return nil }
         guard let ctx = JSContext() else { return nil }
-        ctx.evaluateScript("var b64 = ''; function toB64(arr){ var s=''; for(var i=0;i<arr.length;i++) s+=String.fromCharCode(arr[i]); return btoa(s); }")
+        ctx.evaluateScript("var b64 = '';")
         let b64 = raw.base64EncodedString()
         ctx.setObject(b64, forKeyedSubscript: "b64" as NSString)
         ctx.setObject(b64, forKeyedSubscript: "result" as NSString)
@@ -123,18 +190,6 @@ enum SubCover {
         if s.isEmpty { return nil }
         if s.hasPrefix("data:"), let comma = s.firstIndex(of: ",") { s = String(s[s.index(after: comma)...]) }
         if let d = Data(base64Encoded: s, options: .ignoreUnknownCharacters), let img = UIImage(data: d) { return img }
-        // hex 字符串输出
-        let cleanHex = s.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "\n", with: "")
-        if cleanHex.count > 16, cleanHex.count % 2 == 0, let hexByte = UInt8(cleanHex.prefix(2), radix: 16), hexByte == 0xFF || hexByte == 0x89 || hexByte == 0x52 {
-            var data = Data(); data.reserveCapacity(cleanHex.count / 2)
-            var i = cleanHex.startIndex
-            while i < cleanHex.endIndex {
-                let next = cleanHex.index(i, offsetBy: 2, limitedBy: cleanHex.endIndex) ?? cleanHex.endIndex
-                if let b = UInt8(cleanHex[i..<next], radix: 16) { data.append(b) }
-                i = next
-            }
-            if let img = UIImage(data: data) { return img }
-        }
         return nil
     }
 
@@ -160,24 +215,24 @@ enum SubCover {
         var req = URLRequest(url: u, timeoutInterval: 20)
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
 
-        func process(_ rawData: Data) -> (UIImage?, String) {
+        func process(_ rawData: Data) -> (UIImage?, Data?) {
             var imgData = rawData
             if xorKey > 0 { imgData = Data(imgData.map { UInt8(Int($0) ^ xorKey) }) }
             if let (k, iv) = keyIV(decodeJS),
-               let dec = SubCrypto.aesCBC(rawData, key: k, iv: iv, decrypt: true, padding: true)
-                    ?? SubCrypto.aesCBC(rawData, key: k, iv: iv, decrypt: true, padding: false) {
+               let dec = SubCrypto.aesCBC(imgData, key: k, iv: iv, decrypt: true, padding: true)
+                    ?? SubCrypto.aesCBC(imgData, key: k, iv: iv, decrypt: true, padding: false) {
                 if UIImage(data: dec) != nil {
                     imgData = dec
                 } else if let txt = String(data: dec, encoding: .utf8),
                           let b = Data(base64Encoded: txt.trimmingCharacters(in: .whitespacesAndNewlines)) {
                     imgData = b
-                } else {
-                    imgData = dec
                 }
             }
-            if let img = UIImage(data: imgData) { return (img, "") }
-            if !decodeJS.isEmpty, let img = evalDecodeJS(decodeJS, raw: rawData) { return (img, "") }
-            return (nil, "解码失败(\(rawData.count)B)")
+            if UIImage(data: imgData) != nil { return (UIImage(data: imgData), imgData) }
+            if !decodeJS.isEmpty, let img = evalDecodeJS(decodeJS, raw: rawData) {
+                return (img, img.pngData() ?? rawData)
+            }
+            return (nil, nil)
         }
 
         SubHTTPInsecureSession.dataTask(with: req) { data, resp, error in
@@ -187,24 +242,25 @@ enum SubCover {
             if !primaryReason.isEmpty { primaryReason = String(primaryReason.prefix(32)) }
             var firstWhy = ""
             if let raw = data, !raw.isEmpty {
-                let (img, why) = process(raw)
+                let (img, decData) = process(raw)
                 if let img = img {
-                    memCache.setObject(img, forKey: key as NSString)
-                    DispatchQueue.main.async { completion(img) }
+                    let outImg = (decData != nil) ? saveCache(decData!, fallbackImg: img, key: key) : img
+                    memCache.setObject(outImg, forKey: key as NSString)
+                    DispatchQueue.main.async { completion(outImg) }
                     return
                 }
-                firstWhy = why
+                firstWhy = "解码失败(\(raw.count)B)"
             } else {
                 firstWhy = status > 0 ? "HTTP \(status)" : (primaryReason.isEmpty ? "无数据" : primaryReason)
             }
-            // 第一次没出图（含网络失败 data==nil），一律走 HTTP/1.1 通道兜底
             HTTP1Fetcher.shared.fetch(req) { resp2, d2, err2 in
                 if !d2.isEmpty {
-                    let (img, _) = process(d2)
+                    let (img, decData) = process(d2)
                     if let img = img {
-                        memCache.setObject(img, forKey: key as NSString)
+                        let outImg = (decData != nil) ? saveCache(decData!, fallbackImg: img, key: key) : img
+                        memCache.setObject(outImg, forKey: key as NSString)
                         WasmDiag.shared.log("COVER", "h1.1 成功 \(WasmDiag.shortURL(url))")
-                        DispatchQueue.main.async { completion(img) }
+                        DispatchQueue.main.async { completion(outImg) }
                         return
                     }
                 }
@@ -221,5 +277,4 @@ enum SubCover {
             }
         }.resume()
     }
-
 }

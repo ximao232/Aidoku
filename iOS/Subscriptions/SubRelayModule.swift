@@ -92,54 +92,90 @@ final class SubRelayServer {
 struct SubFavView: View {
     @ObservedObject var store = SubFavStore.shared
     @ObservedObject var sources = SubStore.shared
+    @AppStorage("sub.fav.grid") private var favGrid = true
+
+    private var columns: [GridItem] {
+        [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
+    }
+
+    private func decodeArgs(_ f: SubFavItem) -> (String, [String: String], Int) {
+        if let src = sources.sources.first(where: { $0.sourceUrl == f.sourceUrl }) {
+            return (src.str("coverDecodeJs"), SubParser.defaultHeaders(src), Int(src.str("coverXor")) ?? 0)
+        }
+        return ("", [:], 0)
+    }
+
+    @ViewBuilder private func linkFor(_ f: SubFavItem, grid: Bool) -> some View {
+        let a = decodeArgs(f)
+        if let src = sources.sources.first(where: { $0.sourceUrl == f.sourceUrl }) {
+            NavigationLink(destination: SubDetailView(source: src, item: SubArticle(title: f.title, link: f.link, image: f.image, pubDate: "", desc: f.desc))) {
+                labelContent(f, a: a, grid: grid)
+            }
+            .buttonStyle(.plain)
+        } else {
+            labelContent(f, a: a, grid: grid)
+        }
+    }
+
+    @ViewBuilder private func labelContent(_ f: SubFavItem, a: (String, [String: String], Int), grid: Bool) -> some View {
+        if grid {
+            SubVideoCard(image: f.image, decodeJS: a.0, headers: a.1, xorKey: a.2, title: f.title, subtitle: f.sourceName)
+                .contextMenu {
+                    Button(role: .destructive) { store.remove(f) } label: {
+                        Label("删除收藏", systemImage: "trash")
+                    }
+                }
+        } else {
+            HStack(spacing: 10) {
+                SubRemoteImage(url: f.image, decodeJS: a.0, headers: a.1, xorKey: a.2)
+                    .frame(width: 64, height: 88).cornerRadius(6)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(f.title).lineLimit(2).foregroundColor(.primary)
+                    if !f.desc.isEmpty {
+                        Text(f.desc).font(.caption).foregroundColor(.secondary).lineLimit(2)
+                    }
+                    Text(f.sourceName).font(.caption2).foregroundColor(.secondary)
+                }
+            }
+        }
+    }
 
     var body: some View {
         NavigationView {
-            List {
+            Group {
                 if store.items.isEmpty {
                     Text("还没有收藏，点进视频详情按「收藏」").foregroundColor(.secondary)
-                }
-                ForEach(store.items) { f in
-                    if let src = sources.sources.first(where: { $0.sourceUrl == f.sourceUrl }) {
-                        NavigationLink {
-                            SubDetailView(source: src, item: SubArticle(title: f.title, link: f.link, image: f.image, pubDate: "", desc: f.desc))
-                        } label: {
-                            row(f)
+                } else if favGrid {
+                    ScrollView {
+                        LazyVGrid(columns: columns, spacing: 10) {
+                            ForEach(store.items) { f in
+                                linkFor(f, grid: true)
+                            }
                         }
-                    } else {
-                        row(f)
+                        .padding(12)
                     }
-                }
-                .onDelete { idx in
-                    for i in idx.sorted(by: >) { store.remove(store.items[i]) }
+                } else {
+                    List {
+                        ForEach(store.items) { f in
+                            linkFor(f, grid: false)
+                        }
+                        .onDelete { idx in
+                            for i in idx.sorted(by: >) { store.remove(store.items[i]) }
+                        }
+                    }
+                    .listStyle(.insetGrouped)
                 }
             }
-            .listStyle(.insetGrouped)
             .navigationTitle("收藏")
+            .navigationBarTitleDisplayMode(.inline)
+            .navigationBarItems(trailing:
+                Button {
+                    favGrid.toggle()
+                } label: {
+                    Image(systemName: favGrid ? "square.grid.2x2" : "list.bullet")
+                }
+            )
         }
         .navigationViewStyle(.stack)
     }
-
-    private func row(_ f: SubFavItem) -> some View {
-        var decodeJS = ""
-        var headers: [String: String] = [:]
-        var xorKey = 0
-        if let src = sources.sources.first(where: { $0.sourceUrl == f.sourceUrl }) {
-            decodeJS = src.str("coverDecodeJs")
-            headers = SubParser.defaultHeaders(src)
-            xorKey = Int(src.str("coverXor")) ?? 0
-        }
-        return HStack(spacing: 10) {
-            SubRemoteImage(url: f.image, decodeJS: decodeJS, headers: headers, xorKey: xorKey)
-                .frame(width: 64, height: 88).cornerRadius(6)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(f.title).lineLimit(2)
-                if !f.desc.isEmpty {
-                    Text(f.desc).font(.caption).foregroundColor(.secondary).lineLimit(2)
-                }
-                Text(f.sourceName).font(.caption2).foregroundColor(.secondary)
-            }
-        }
-    }
 }
-
