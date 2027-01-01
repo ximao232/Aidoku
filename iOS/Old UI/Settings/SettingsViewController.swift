@@ -6,6 +6,7 @@
 //
 
 import UIKit
+import SwiftUI
 import SafariServices
 import Nuke
 import WebKit
@@ -275,6 +276,8 @@ class SettingsViewController: SettingsTableViewController {
             ])
         ])
 
+        applyCustomVisibility()
+
         let updateAppearanceBlock: (Notification) -> Void = { [weak self] _ in
             if !UserDefaults.standard.bool(forKey: "General.useSystemAppearance") {
                 if UserDefaults.standard.integer(forKey: "General.appearance") == 0 {
@@ -378,6 +381,8 @@ extension SettingsViewController {
     override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         if let item = items[indexPath.section].items?[indexPath.row] {
             switch item.key {
+        case "SubDiag.show":
+            present(UIHostingController(rootView: SubDiagView()), animated: true)
             case "About.about":
                 navigationController?.pushViewController(SettingsAboutViewController(), animated: true)
 
@@ -544,5 +549,37 @@ extension SettingsViewController {
         if let bundleID = Bundle.main.bundleIdentifier {
             UserDefaults.standard.removePersistentDomain(forName: bundleID)
         }
+    }
+}
+
+
+// MARK: - 显示精简（只隐藏入口，不删底层逻辑与设置值）
+extension SettingsViewController {
+    func applyCustomVisibility() {
+        let aboutTitle = NSLocalizedString("ABOUT", comment: "")
+        let generalTitle = NSLocalizedString("GENERAL", comment: "")
+        let browseTitle = NSLocalizedString("BROWSE", comment: "")
+        let readerTitle = NSLocalizedString("READER", comment: "")
+
+        var visible: [SettingItem] = []
+        for var group in self.items {
+            let t = group.title ?? ""
+            if t == aboutTitle {
+                group.items = group.items?.filter { $0.key == "About.about" }
+                visible.append(group)
+            } else if t == generalTitle {
+                group.items = group.items?.filter {
+                    $0.key == "General.appearance" || $0.key == "General.useSystemAppearance"
+                }
+                visible.append(group)
+            } else if t == browseTitle || t == readerTitle {
+                visible.append(group)
+            }
+        }
+        let diagGroup = SettingItem(type: "group", title: "诊断", items: [
+            SettingItem(type: "button", key: "SubDiag.show", title: "诊断日志")
+        ])
+        visible.append(diagGroup)
+        self.items = visible
     }
 }

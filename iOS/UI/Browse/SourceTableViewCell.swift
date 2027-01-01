@@ -185,8 +185,7 @@ class SourceTableViewCell: UITableViewCell {
             ])
             symbolLabel = lb
         }
-        let s = (UserDefaults.standard.string(forKey: "sub.sourceSymbol") ?? "").trimmingCharacters(in: .whitespaces)
-        symbolLabel?.text = s.isEmpty ? "◈" : s
+        symbolLabel?.text = "◈"
         symbolLabel?.isHidden = false
     }
 

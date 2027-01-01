@@ -66,14 +66,8 @@ class ReaderSettingsViewController: SettingsTableViewController {
 
         items = [items[0]]
 
-        switch mode {
-        case "rtl", "ltr", "vertical": // paged
+        if mode != "scroll" && mode != "webtoon" {
             items.append(ReaderPagedViewModel.settings)
-        case "scroll", "webtoon": // scroll
-            items.append(ReaderWebtoonViewModel.settings)
-        default: // all settings
-            items.append(ReaderPagedViewModel.settings)
-            items.append(ReaderWebtoonViewModel.settings)
         }
     }
 
