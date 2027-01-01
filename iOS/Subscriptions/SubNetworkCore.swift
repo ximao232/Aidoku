@@ -71,48 +71,77 @@ enum SubHTTP {
         guard let u = URL(string: url), let scheme = u.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return nil }
         let rateMS = parseRateMS(rate)
         let throttleKey = (rateMS > 0 ? "r:" + String(rateMS) + "|" : "") + (u.host ?? "")
+        applyRate(key: throttleKey, intervalMS: rateMS)
 
-        var lastResult: SubHTTPResult?
-        for attempt in 0..<2 {
-            applyRate(key: throttleKey, intervalMS: rateMS)
-            let t0 = Date()
-            var req = URLRequest(url: u, timeoutInterval: timeout)
-            req.httpMethod = method
-            var h = headers
-            if h.keys.first(where: { $0.lowercased() == "user-agent" }) == nil { h["User-Agent"] = SubText.userAgent }
-            for (k, v) in h { req.setValue(v, forHTTPHeaderField: k) }
-            if let b = body { req.httpBody = b }
-            let box = ResBox()
-            let sem = DispatchSemaphore(value: 0)
-            let task = SubHTTPInsecureSession.dataTask(with: req) { data, resp, error in
-                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                var hdrs: [String: String] = [:]
-                if let rh = (resp as? HTTPURLResponse)?.allHeaderFields as? [String: Any] {
-                    for (k, v) in rh { hdrs[k.lowercased()] = "\(v)" }
-                }
-                let raw = data ?? Data()
-                box.set(SubHTTPResult(code: code, text: SubText.decode(raw), headers: hdrs, data: raw, error: error?.localizedDescription))
-                sem.signal()
-            }
-            task.resume()
-            if sem.wait(timeout: .now() + timeout + 5) == .timedOut {
-                task.cancel()
-                box.set(SubHTTPResult(code: 0, text: "", headers: [:], data: Data(), error: "请求超时"))
-            }
-            let r = box.get() ?? SubHTTPResult(code: 0, text: "", headers: [:], data: Data(), error: "未知错误")
-            lastResult = r
-            let ms = Int(Date().timeIntervalSince(t0) * 1000)
-            let host = u.host ?? url
-            let pathHead = String(u.path.prefix(50))
-            if r.code == 0 || r.code >= 400 {
-                WasmDiag.shared.log("HTTP", "\(method) \(host)\(pathHead) -> \(r.code) (\(ms)ms) \(r.error ?? "")")
-            } else if attempt == 0 {
-                WasmDiag.shared.log("HTTP", "\(method) \(host)\(pathHead) -> \(r.code) (\(ms)ms)")
-            }
-            // 只对真正的网络失败（code==0）重试一次；HTTP 4xx/5xx 直接返回不盲目重发
-            if r.code != 0 { break }
+        let t0 = Date()
+        var req = URLRequest(url: u, timeoutInterval: timeout)
+        req.httpMethod = method
+        var h = headers
+        if h.keys.first(where: { $0.lowercased() == "user-agent" }) == nil { h["User-Agent"] = SubText.userAgent }
+        for (k, v) in h { req.setValue(v, forHTTPHeaderField: k) }
+        if let b = body { req.httpBody = b }
+
+        final class ResBox {
+            let lock = NSLock()
+            var value: SubHTTPResult?
+            func set(_ v: SubHTTPResult) { lock.lock(); value = v; lock.unlock() }
+            func get() -> SubHTTPResult? { lock.lock(); defer { lock.unlock() }; return value }
         }
-        return lastResult
+
+        let box = ResBox()
+        let sem = DispatchSemaphore(value: 0)
+        let task = SubHTTPInsecureSession.dataTask(with: req) { data, resp, error in
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            var hdrs: [String: String] = [:]
+            if let rh = (resp as? HTTPURLResponse)?.allHeaderFields as? [String: Any] {
+                for (k, v) in rh { hdrs[k.lowercased()] = "\(v)" }
+            }
+            let raw = data ?? Data()
+            var errMsg = error?.localizedDescription
+            if let ne = error as NSError? { errMsg = "\(errMsg ?? "err")[domain=\(ne.domain) code=\(ne.code)]" }
+            box.set(SubHTTPResult(code: code, text: SubText.decode(raw), headers: hdrs, data: raw, error: errMsg))
+            sem.signal()
+        }
+        task.resume()
+        if sem.wait(timeout: .now() + timeout + 5) == .timedOut {
+            task.cancel()
+            box.set(SubHTTPResult(code: 0, text: "", headers: [:], data: Data(), error: "URLSession请求超时"))
+        }
+        let r = box.get() ?? SubHTTPResult(code: 0, text: "", headers: [:], data: Data(), error: "未知错误")
+        let ms = Int(Date().timeIntervalSince(t0) * 1000)
+        let host = u.host ?? url
+        let shortP = WasmDiag.shortURL(url, maxLen: 75)
+
+        if r.code != 0 {
+            if r.code >= 400 {
+                WasmDiag.shared.log("HTTP", "\(method) \(shortP) -> HTTP \(r.code) (\(ms)ms)")
+            }
+            return r
+        }
+
+        // URLSession 网络/SSL/协议层失败（code==0）：立刻走 HTTP/1.1 通道兜底（支持 GET/POST）
+        WasmDiag.shared.log("HTTP", "\(method) \(shortP) URLSession失败(\(ms)ms): \(r.error ?? "?") -> 尝试h1.1")
+        if Thread.isMainThread { return r }
+        var fbResult: SubHTTPResult?
+        let sem2 = DispatchSemaphore(value: 0)
+        let t1 = Date()
+        HTTP1Fetcher.shared.fetch(req, timeout: timeout) { resp2, d2, err2 in
+            let code2 = resp2?.statusCode ?? 0
+            var hdrs2: [String: String] = [:]
+            if let rh = resp2?.allHeaderFields { for (k, v) in rh { hdrs2[k.lowercased()] = "\(v)" } }
+            fbResult = SubHTTPResult(code: code2, text: SubText.decode(d2), headers: hdrs2, data: d2, error: err2?.localizedDescription)
+            sem2.signal()
+        }
+        if sem2.wait(timeout: .now() + timeout + 5) == .timedOut {
+            WasmDiag.shared.log("HTTP", "h1.1超时 \(shortP)")
+        }
+        let fbMs = Int(Date().timeIntervalSince(t1) * 1000)
+        if let fb = fbResult, fb.code != 0 {
+            WasmDiag.shared.log("HTTP-FB", "\(method) \(shortP) h1.1 -> HTTP \(fb.code) (\(fbMs)ms) \(fb.data.count)B")
+            return fb
+        }
+        WasmDiag.shared.log("HTTP-FB", "\(method) \(shortP) h1.1也失败: \(fbResult?.error ?? "超时/无响应")")
+        return r
     }
 }
 

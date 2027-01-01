@@ -52,11 +52,11 @@ enum ImageTransform {
 final class HTTP1Fetcher: @unchecked Sendable {
     static let shared = HTTP1Fetcher()
 
-    func fetch(_ request: URLRequest, completion: @escaping (HTTPURLResponse?, Data, Error?) -> Void) {
+    func fetch(_ request: URLRequest, timeout: Double = 25, completion: @escaping (HTTPURLResponse?, Data, Error?) -> Void) {
         guard let url = request.url else {
             completion(nil, Data(), NSError(domain: "HTTP1Fetcher", code: -1)); return
         }
-        let st = State(request: request, url: url, timeout: 30, completion: completion)
+        let st = State(request: request, url: url, timeout: timeout, completion: completion)
         st.start()
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + st.timeout + 2) { [weak st] in
             guard let st else { return }
@@ -132,19 +132,26 @@ final class HTTP1Fetcher: @unchecked Sendable {
         func sendRequest() {
             var pathWithQuery = url.path.isEmpty ? "/" : url.path
             if let q = url.query, !q.isEmpty { pathWithQuery += "?" + q }
-            var hostHeader = url.host ?? ""
-            if let p = url.port { hostHeader += ":\(p)" }
-            var req = "GET \(pathWithQuery) HTTP/1.1\r\n"
+            let hostHeader = url.host ?? ""
+            let method = request.httpMethod ?? "GET"
+            var req = "\(method) \(pathWithQuery) HTTP/1.1\r\n"
             req += "Host: \(hostHeader)\r\n"
             for (k, v) in request.allHTTPHeaderFields ?? [:] {
                 let lk = k.lowercased()
-                if lk == "accept-encoding" || lk == "host" || lk == "connection" { continue }
+                if lk == "accept-encoding" || lk == "host" || lk == "connection" || lk == "content-length" { continue }
                 req += "\(k): \(v)\r\n"
             }
             req += "Accept-Encoding: identity\r\n"
-            req += "Connection: close\r\n\r\n"
+            req += "Connection: close\r\n"
+            let bodyData = request.httpBody ?? Data()
+            if bodyData.count > 0 || method.uppercased() == "POST" || method.uppercased() == "PUT" {
+                req += "Content-Length: \(bodyData.count)\r\n"
+            }
+            req += "\r\n"
+            var packet = Data(req.utf8)
+            if !bodyData.isEmpty { packet.append(bodyData) }
             let st = self
-            conn?.send(content: req.data(using: .utf8), completion: .contentProcessed { error in
+            conn?.send(content: packet, completion: .contentProcessed { error in
                 if let error { st.finish(nil, Data(), error); return }
                 st.receiveLoop()
             })
@@ -207,7 +214,31 @@ final class HTTP1Fetcher: @unchecked Sendable {
                 start()
                 return
             }
+            if let ce = headers["content-encoding"], ce.lowercased().contains("gzip") {
+                bodyData = Self.gunzip(bodyData) ?? bodyData
+            }
             finish(response, bodyData, nil)
+        }
+
+        static func gunzip(_ d: Data) -> Data? {
+            // 跳过 10 字节 gzip 头与 8 字节尾，用 libcompression 解 raw deflate（不够则逐档放大缓冲）
+            guard d.count > 18 else { return nil }
+            let raw = d.subdata(in: 10..<(d.count - 8))
+            var out = Data(count: d.count * 8)
+            for _ in 0..<4 {
+                let n = out.withUnsafeMutableBytes { dst -> Int in
+                    guard let base = dst.baseAddress else { return 0 }
+                    return raw.withUnsafeBytes { src -> Int in
+                        guard let sb = src.baseAddress else { return 0 }
+                        return compression_decode_buffer(base.assumingMemoryBound(to: UInt8.self), out.count, sb.assumingMemoryBound(to: UInt8.self), raw.count, nil, COMPRESSION_ZLIB)
+                    }
+                }
+                if n == 0 { return nil }
+                if n < out.count { out.count = n; return out }
+                if out.count > 48 * 1024 * 1024 { return nil }
+                out.count = out.count * 4
+            }
+            return nil
         }
 
         static func dechunk(_ d: Data) -> Data {

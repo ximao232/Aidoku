@@ -3,15 +3,6 @@ import Foundation
 import SwiftUI
 import UIKit
 import Combine
-import WebKit
-import AVFoundation
-import JavaScriptCore
-import SwiftSoup
-import CommonCrypto
-import Nuke
-import Network
-import Security
-import Compression
 
 struct SubscriptionRootView: View {
     @ObservedObject var store = SubStore.shared
@@ -70,7 +61,7 @@ struct SubscriptionRootView: View {
                 }
                 .onDelete { store.remove(at: $0) }
                 Section {
-                    Text("Build v13 · 通用基础设施版（点击右上角「诊断」看请求日志）")
+                    Text("Build v14 · 通用基础设施版（点左上角「诊断」可分块复制日志发给我）")
                         .font(.caption2).foregroundColor(.secondary)
                 }
             }
@@ -110,34 +101,161 @@ struct SubscriptionRootView: View {
 
 struct SubDiagView: View {
     @ObservedObject var diag = WasmDiag.shared
-    @State private var copied = false
     @Environment(\.presentationMode) var pm
+    @AppStorage("sub.diag.chunkLimit") private var chunkLimit: Int = 1800
+    @State private var targetIdx = 0
+    @State private var expandedIdx: Int? = 0
+    @State private var toast = ""
+
+    private func allLines() -> [String] {
+        let iosVer = UIDevice.current.systemVersion
+        let mangaSrcs = SourceManager.shared.sources
+            .map { "\($0.manifest.info.id)=v\($0.manifest.info.version)" }
+            .joined(separator: ", ")
+        let subSrcs = SubStore.shared.sources.map { $0.sourceName }.joined(separator: ", ")
+        var out: [String] = [
+            "[ENV] Build v14 | iOS \(iosVer) | 漫画源版本: \(mangaSrcs.isEmpty ? "无" : mangaSrcs)",
+            "[ENV] 订阅源: \(subSrcs.isEmpty ? "无" : subSrcs)",
+            "[ENV] 日志条数: \(diag.snapshot().count)"
+        ]
+        out.append(contentsOf: diag.snapshot())
+        return out
+    }
+
+    private func makeChunks(_ lines: [String], limit: Int) -> [String] {
+        var chunks: [String] = []
+        var cur = ""
+        for line in lines {
+            if line.count > limit {
+                if !cur.isEmpty { chunks.append(cur); cur = "" }
+                let chars = Array(line)
+                var i = 0
+                while i < chars.count {
+                    let end = min(i + limit, chars.count)
+                    chunks.append(String(chars[i..<end]))
+                    i = end
+                }
+                continue
+            }
+            if cur.isEmpty {
+                cur = line
+            } else if cur.count + line.count + 1 <= limit {
+                cur += "\n" + line
+            } else {
+                chunks.append(cur)
+                cur = line
+            }
+        }
+        if !cur.isEmpty { chunks.append(cur) }
+        return chunks
+    }
+
+    private func copyChunk(_ idx: Int, chunks: [String]) {
+        guard idx >= 0, idx < chunks.count else { return }
+        UIPasteboard.general.string = chunks[idx]
+        targetIdx = idx
+        toast = "已复制第 \(idx + 1) 块（\(chunks[idx].count) 字）"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+            if self.toast == "已复制第 \(idx + 1) 块（\(chunks[idx].count) 字）" { self.toast = "" }
+        }
+    }
 
     var body: some View {
-        NavigationView {
+        let chunks = makeChunks(allLines(), limit: chunkLimit)
+        let safeIdx = min(max(0, targetIdx), max(0, chunks.count - 1))
+
+        return NavigationView {
             List {
-                Section {
-                    HStack(spacing: 16) {
-                        Button("复制全部") {
-                            let text = diag.snapshot().joined(separator: "\n")
-                            UIPasteboard.general.string = text
-                            copied = true
+                Section(header: Text("分块复制（避免 QQ 输入框字数上限截断）")) {
+                    Picker("单块字数上限", selection: $chunkLimit) {
+                        Text("1500 字").tag(1500)
+                        Text("1800 字").tag(1800)
+                        Text("2500 字").tag(2500)
+                        Text("3500 字").tag(3500)
+                    }
+                    .pickerStyle(.segmented)
+                    .onChange(of: chunkLimit) { _ in targetIdx = 0 }
+
+                    Text("共 \(chunks.count) 块。流程：点下面「复制当前块」→ 去 QQ 粘贴发送 → 回来点「下一块 ›」→ 再复制发送。")
+                        .font(.caption2).foregroundColor(.secondary)
+
+                    HStack(spacing: 12) {
+                        Button {
+                            copyChunk(safeIdx, chunks: chunks)
+                        } label: {
+                            Text(chunks.isEmpty ? "没有日志" : "复制第 \(safeIdx + 1)/\(chunks.count) 块")
+                                .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.borderedProminent)
-                        Button("清空") { diag.clear() }
-                            .buttonStyle(.bordered)
-                        Spacer()
-                        Text(copied ? "已复制" : "\(diag.entries.count) 条").font(.caption).foregroundColor(.secondary)
+                        .disabled(chunks.isEmpty)
+
+                        Button("下一块 ›") {
+                            if safeIdx + 1 < chunks.count {
+                                targetIdx = safeIdx + 1
+                                expandedIdx = safeIdx + 1
+                            } else {
+                                targetIdx = 0
+                                expandedIdx = 0
+                                toast = "已回到第 1 块"
+                            }
+                        }
+                        .buttonStyle(.bordered)
                     }
-                    Text("点「复制全部」后把日志发给开发者，可直接看到请求状态码、耗时、图片失败原因与 WASM 网络错误。")
-                        .font(.caption2).foregroundColor(.secondary)
+
+                    HStack(spacing: 14) {
+                        Button("‹ 上一块") {
+                            if safeIdx > 0 {
+                                targetIdx = safeIdx - 1
+                                expandedIdx = safeIdx - 1
+                            }
+                        }.font(.caption)
+                        Button("全部合并复制(不分块)") {
+                            UIPasteboard.general.string = allLines().joined(separator: "\n")
+                            toast = "已合并复制全部日志"
+                        }.font(.caption)
+                        Spacer()
+                        if !toast.isEmpty {
+                            Text(toast).font(.caption2).foregroundColor(.blue)
+                        }
+                    }
+                    Button("清空日志") {
+                        diag.clear()
+                        targetIdx = 0
+                        expandedIdx = 0
+                    }.font(.caption).foregroundColor(.red)
                 }
-                ForEach(Array(diag.entries.reversed().enumerated()), id: \.offset) { item in
-                    Text(item.element).font(.system(size: 10, design: .monospaced)).textSelection(.enabled)
+
+                Section(header: Text("每一块（点右侧按钮可单独复制该块；点展开可查看内容）")) {
+                    ForEach(Array(chunks.enumerated()), id: \.offset) { idx, text in
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("第 \(idx + 1) 块 · \(text.count) 字")
+                                    .font(.subheadline.weight(idx == safeIdx ? .semibold : .regular))
+                                    .foregroundColor(idx == safeIdx ? .blue : .primary)
+                                Spacer()
+                                Button("复制第 \(idx + 1) 块") {
+                                    expandedIdx = nil
+                                    copyChunk(idx, chunks: chunks)
+                                }.font(.caption)
+                            }
+                            Button {
+                                expandedIdx = (expandedIdx == idx) ? nil : idx
+                            } label: {
+                                Text(expandedIdx == idx ? "收起内容" : "展开查看这一块内容")
+                                    .font(.caption2).foregroundColor(.secondary)
+                            }
+                            if expandedIdx == idx {
+                                Text(text)
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .lineLimit(nil)
+                            }
+                        }
+                        .padding(.vertical, 3)
+                    }
                 }
             }
-            .listStyle(.plain)
-            .navigationTitle("诊断日志 (v13)")
+            .listStyle(.insetGrouped)
+            .navigationTitle("诊断日志 v14")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {

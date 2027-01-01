@@ -183,6 +183,7 @@ enum SubCover {
         SubHTTPInsecureSession.dataTask(with: req) { data, resp, error in
             let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
             var primaryReason = error?.localizedDescription ?? ""
+            if let ne = error as NSError? { primaryReason = "err\(ne.code) " + primaryReason }
             if !primaryReason.isEmpty { primaryReason = String(primaryReason.prefix(32)) }
             var firstWhy = ""
             if let raw = data, !raw.isEmpty {
@@ -210,10 +211,12 @@ enum SubCover {
                 let status2 = resp2?.statusCode ?? 0
                 let r2: String
                 if let err2 = err2 { r2 = String(err2.localizedDescription.prefix(24)) }
-                else if status2 > 0 { r2 = "HTTP \(status2) 解码失败" }
+                else if status2 >= 400 || (status2 > 0 && (status2 < 200 || status2 >= 400)) { r2 = "HTTP \(status2)" }
+                else if status2 == 200 { r2 = "解码失败" }
                 else { r2 = firstWhy.isEmpty ? "失败" : firstWhy }
                 setReason(r2, for: key)
-                WasmDiag.shared.log("COVER", "失败 \(WasmDiag.shortURL(url)) \(r2)")
+                let firstTag = firstWhy.replacingOccurrences(of: "\n", with: " ")
+                WasmDiag.shared.log("COVER", "失败 \(WasmDiag.shortURL(url, maxLen: 75)) 首因=[\(firstTag)] h1.1后=[\(r2)]")
                 DispatchQueue.main.async { completion(nil) }
             }
         }.resume()

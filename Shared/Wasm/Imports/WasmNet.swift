@@ -267,18 +267,39 @@ extension WasmNet {
     var send: (Int32) -> Void {
         { descriptor in
             guard let request = self.globalStore.requests[descriptor] else { return }
-            let url: URL?
-            // iOS 17 encodes by default the url string causing double encoded characters
-            if #available(iOS 17.0, *) {
-                // it seems if we pass a valid RFC 3986 url string to URL() it behaves the same as on iOS 16
-                let urlEncoded = request.URL?
-                    .removingPercentEncoding?
-                    .addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed)
-                url = URL(string: urlEncoded ?? "", encodingInvalidCharacters: false)
-            } else {
-                url = URL(string: request.URL ?? "")
+            let rawURL = request.URL ?? ""
+            var url = URL(string: rawURL)
+            if url == nil {
+                // 仅当严格构造失败时清理控制字符与裸 % 再编码，避免把合法 %2F 二次编码
+                let cleaned = rawURL
+                    .components(separatedBy: CharacterSet.newlines.union(.controlCharacters)).joined()
+                var fixedPct = ""
+                let chars = Array(cleaned)
+                var i = 0
+                while i < chars.count {
+                    let c = chars[i]
+                    if c == "%" {
+                        let next1 = (i + 1 < chars.count) ? chars[i + 1] : " "
+                        let next2 = (i + 2 < chars.count) ? chars[i + 2] : " "
+                        let ok = next1.isHexDigit && next2.isHexDigit
+                        fixedPct += ok ? "%" : "%25"
+                        if ok {
+                            fixedPct.append(next1)
+                            fixedPct.append(next2)
+                            i += 3
+                            continue
+                        }
+                    } else {
+                        fixedPct.append(c)
+                    }
+                    i += 1
+                }
+                url = URL(string: fixedPct.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? fixedPct)
             }
-            guard let url else { return }
+            guard let url else {
+                WasmDiag.shared.log("WASM-URL", "无法构造URL: \(String(rawURL.prefix(140)))")
+                return
+            }
 
             var urlRequest = URLRequest(url: url)
 
