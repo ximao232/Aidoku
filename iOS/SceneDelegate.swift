@@ -1244,16 +1244,12 @@ enum SubCover {
         }
         var req = URLRequest(url: u, timeoutInterval: 20)
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
-        SubHTTPInsecureSession.dataTask(with: req) { data, _, _ in
-            guard let data = data, !data.isEmpty else {
-                DispatchQueue.main.async { completion(nil) }
-                return
-            }
-            var imgData = data
+        func process(_ rawData: Data) -> UIImage? {
+            var imgData = rawData
             if xorKey > 0 { imgData = Data(imgData.map { UInt8(Int($0) ^ xorKey) }) }
             if let (k, iv) = keyIV(decodeJS),
-               let dec = SubCrypto.aesCBC(data, key: k, iv: iv, decrypt: true, padding: true)
-                    ?? SubCrypto.aesCBC(data, key: k, iv: iv, decrypt: true, padding: false) {
+               let dec = SubCrypto.aesCBC(rawData, key: k, iv: iv, decrypt: true, padding: true)
+                    ?? SubCrypto.aesCBC(rawData, key: k, iv: iv, decrypt: true, padding: false) {
                 if UIImage(data: dec) != nil {
                     imgData = dec
                 } else if let txt = String(data: dec, encoding: .utf8),
@@ -1263,8 +1259,26 @@ enum SubCover {
                     imgData = dec
                 }
             }
-            let img = UIImage(data: imgData)
-            DispatchQueue.main.async { completion(img) }
+            if let img = UIImage(data: imgData) { return img }
+            if req.value(forHTTPHeaderField: "X-Img-Decrypt") == "f91" {
+                if let dec = F91Decrypt.decrypt(rawData) { return UIImage(data: dec) }
+            }
+            return nil
+        }
+        SubHTTPInsecureSession.dataTask(with: req) { data, _, _ in
+            guard let data = data, !data.isEmpty else {
+                DispatchQueue.main.async { completion(nil) }
+                return
+            }
+            if let img = process(data) {
+                DispatchQueue.main.async { completion(img) }
+                return
+            }
+            // 二次尝试：强制 HTTP/1.1 通道（绕过 h2 服务端错误）
+            HTTP1Fetcher.shared.fetch(req) { _, d2, _ in
+                let img = d2.isEmpty ? nil : process(d2)
+                DispatchQueue.main.async { completion(img) }
+            }
         }.resume()
     }
 }
