@@ -84,7 +84,7 @@ extension SourceManager {
         if let temporaryDirectory = FileManager.default.temporaryDirectory {
             if fileUrl.scheme != "file" {
                 do {
-                    let location = try await URLSession.shared.download(for: URLRequest.from(url))
+                    let location = try await URLSession.shared.download(for: URLRequest.fresh(url))
                     fileUrl = location
                 } catch {
                     return nil
@@ -211,11 +211,11 @@ extension SourceManager {
     func loadSourceList(url: URL) async -> [ExternalSourceInfo]? {
         if !url.pathExtension.isEmpty {
             return try? await URLSession.shared.object(
-                from: url
+                from: URLRequest.fresh(url)
             ) as [ExternalSourceInfo]
         } else {
             if let sources = try? await URLSession.shared.object(
-                from: url.appendingPathComponent("index.min.json")
+                from: URLRequest.fresh(url.appendingPathComponent("index.min.json"))
             ) as [ExternalSourceInfo] {
                 return sources
             } else {

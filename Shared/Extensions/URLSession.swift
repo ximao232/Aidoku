@@ -17,6 +17,12 @@ extension URLRequest {
         req.httpMethod = method
         return req
     }
+
+    static func fresh(_ url: URL, timeout: TimeInterval = 20) -> URLRequest {
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        return req
+    }
 }
 
 extension URLSession {
