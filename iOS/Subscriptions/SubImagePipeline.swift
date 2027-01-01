@@ -76,6 +76,7 @@ enum ImageTransform {
         guard !data.isEmpty, data.count % 16 == 0, iv.count == 16 else { return nil }
         for opt in [CCOptions(kCCOptionPKCS7Padding), CCOptions(0)] {
             var out = Data(count: data.count + 32)
+            let outCap = out.count
             var outLen = 0
             let status = out.withUnsafeMutableBytes { dst -> Int32 in
                 guard let db = dst.baseAddress else { return -1 }
@@ -85,7 +86,7 @@ enum ImageTransform {
                         guard let kbp = kb.baseAddress else { return -1 }
                         return iv.withUnsafeBytes { ivb in
                             guard let ivbp = ivb.baseAddress else { return -1 }
-                            return CCCrypt(CCOperation(kCCDecrypt), CCAlgorithm(kCCAlgorithmAES), opt, kbp, key.count, ivbp, sbp, data.count, db, out.count, &outLen)
+                            return CCCrypt(CCOperation(kCCDecrypt), CCAlgorithm(kCCAlgorithmAES), opt, kbp, key.count, ivbp, sbp, data.count, db, outCap, &outLen)
                         }
                     }
                 }
