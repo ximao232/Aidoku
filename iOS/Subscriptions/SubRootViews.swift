@@ -274,7 +274,7 @@ struct SubDiagView: View {
             .joined(separator: ", ")
         let subSrcs = SubStore.shared.sources.map { $0.sourceName }.joined(separator: ", ")
         var out: [String] = [
-            "[ENV] Build v16 | iOS \(iosVer) | 漫画源版本: \(mangaSrcs.isEmpty ? "无" : mangaSrcs)",
+            "[ENV] Build v18 | iOS \(iosVer) | 漫画源版本: \(mangaSrcs.isEmpty ? "无" : mangaSrcs)",
             "[ENV] 订阅源: \(subSrcs.isEmpty ? "无" : subSrcs)",
             "[ENV] 日志条数: \(diag.snapshot().count)"
         ]

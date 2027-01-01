@@ -68,29 +68,8 @@ class ReaderPagedViewController: BaseObservingViewController {
     }
 
     func updatePageLayout() {
-        usesDoublePages = {
-            self.usesAutoPageLayout = false
-            switch UserDefaults.standard.string(forKey: "Reader.pagedPageLayout") {
-            case "single": return false
-            case "double": return true
-            case "auto":
-                self.usesAutoPageLayout = true
-                return self.view.bounds.width > self.view.bounds.height
-            default: return false
-            }
-        }()
-    }
-
-    override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
-        super.viewWillTransition(to: size, with: coordinator)
-
-        if usesAutoPageLayout {
-            usesDoublePages = size.width > size.height
-            // refresh all pages (TODO: can this be improved?)
-            Task {
-                await loadChapter(startPage: currentPage)
-            }
-        }
+        usesAutoPageLayout = false
+        usesDoublePages = UserDefaults.standard.string(forKey: "Reader.pagedPageLayout") == "double"
     }
 }
 

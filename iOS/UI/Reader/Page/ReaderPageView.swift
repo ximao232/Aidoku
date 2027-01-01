@@ -16,6 +16,7 @@ class ReaderPageView: UIView {
     let progressView = CircularProgressView(frame: CGRect(x: 0, y: 0, width: 40, height: 40))
     private var imageWidthConstraint: NSLayoutConstraint?
     private var imageHeightConstraint: NSLayoutConstraint?
+    private var lastFixedBoundsSize: CGSize = .zero
     var maxWidth = false
 
     var imageTask: ImageTask?
@@ -209,9 +210,17 @@ class ReaderPageView: UIView {
         return false
     }
 
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if bounds.width > 0, bounds.height > 0, bounds.size != lastFixedBoundsSize {
+            lastFixedBoundsSize = bounds.size
+            fixImageSize()
+        }
+    }
+
     // match image constraints with image size
     func fixImageSize() {
-        guard imageView.image != nil else { return }
+        guard imageView.image != nil, bounds.width > 0, bounds.height > 0 else { return }
 
         imageHeightConstraint?.isActive = false
         imageWidthConstraint?.isActive = false
@@ -219,7 +228,7 @@ class ReaderPageView: UIView {
         if
             !maxWidth,
             case let height = imageView.image!.size.height * (bounds.width / imageView.image!.size.width),
-            height > bounds.height || UIScreen.main.bounds.width > UIScreen.main.bounds.height // fix for double pages
+            height > bounds.height || bounds.width > bounds.height
         {
             // max height, variable width
             let multiplier = imageView.image!.size.width / imageView.image!.size.height
