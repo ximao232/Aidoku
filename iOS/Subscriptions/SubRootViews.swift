@@ -73,101 +73,189 @@ struct SubVideoCard: View {
     }
 }
 
-struct SubscriptionRootView: View {
-    @ObservedObject var store = SubStore.shared
-    @ObservedObject var layout = SubLayoutSettings.shared
-    @State private var showImport = false
-    @State private var noteTarget: SubSource?
-    @State private var noteText = ""
+final class SubSourceHomeController: UITableViewController, UISearchResultsUpdating {
+    private let store = SubStore.shared
+    private let layout = SubLayoutSettings.shared
+    private var bag = Set<AnyCancellable>()
+    private lazy var searchController = UISearchController(searchResultsController: nil)
+    private var shown: [SubSource] = []
 
-    @ViewBuilder private func sourceRow(_ s: SubSource) -> some View {
-        NavigationLink(destination: SubSourceView(source: s)) {
-            HStack(spacing: 12) {
-                Text("◈")
-                    .font(.system(size: 21))
-                    .foregroundColor(.secondary)
-                    .frame(width: 26, alignment: .center)
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 4) {
-                        if (s.pinned ?? false) {
-                            Image(systemName: "arrow.up").font(.caption2).foregroundColor(.orange)
-                        }
-                        Text(s.sourceName).lineLimit(1)
-                    }
-                    if let nt = s.note, !nt.isEmpty {
-                        Text(nt).font(.caption).foregroundColor(.secondary).lineLimit(1)
-                    }
-                }
-            }
+    init() {
+        super.init(style: .grouped)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        title = "订阅源"
+        navigationController?.navigationBar.prefersLargeTitles = true
+        navigationItem.hidesSearchBarWhenScrolling = false
+
+        searchController.searchResultsUpdater = self
+        searchController.obscuresBackgroundDuringPresentation = false
+        navigationItem.searchController = searchController
+
+        tableView.register(SourceTableViewCell.self, forCellReuseIdentifier: "SourceTableViewCell")
+        tableView.register(
+            UITableViewHeaderFooterView.self,
+            forHeaderFooterViewReuseIdentifier: String(describing: UITableViewHeaderFooterView.self)
+        )
+        tableView.rowHeight = UITableView.automaticDimension
+        tableView.estimatedRowHeight = 72
+        tableView.sectionFooterHeight = 8
+        tableView.separatorStyle = .none
+        tableView.backgroundColor = .systemBackground
+
+        updateNavbarButtons()
+        store.$sources.receive(on: DispatchQueue.main).sink { [weak self] _ in
+            self?.refreshList()
+            self?.updateNavbarButtons()
+        }.store(in: &bag)
+        refreshList()
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        refreshList()
+    }
+
+    private func updateNavbarButtons() {
+        let importBtn = UIBarButtonItem(title: "导入", style: .plain, target: self, action: #selector(openImport))
+        let layoutBtn = UIBarButtonItem(
+            image: UIImage(systemName: layout.globalMode == "grid" ? "square.grid.2x2" : "list.bullet"),
+            style: .plain,
+            target: self,
+            action: #selector(toggleGlobalLayout)
+        )
+        navigationItem.rightBarButtonItems = [importBtn, layoutBtn]
+    }
+
+    @objc private func toggleGlobalLayout() {
+        layout.toggleGlobal()
+        updateNavbarButtons()
+    }
+
+    @objc private func openImport() {
+        present(UIHostingController(rootView: SubImportView()), animated: true)
+    }
+
+    private func refreshList() {
+        let q = searchController.searchBar.text?.trimmingCharacters(in: .whitespaces) ?? ""
+        let all = store.sources
+        shown = q.isEmpty ? all : all.filter {
+            $0.sourceName.localizedCaseInsensitiveContains(q)
+                || ($0.note ?? "").localizedCaseInsensitiveContains(q)
+                || ($0.sourceGroup ?? "").localizedCaseInsensitiveContains(q)
         }
-        .contextMenu {
-            Button {
-                store.togglePin(s)
-            } label: {
-                Label((s.pinned ?? false) ? "取消置顶" : "置顶", systemImage: "arrow.up")
-            }
-            Button {
-                noteText = s.note ?? ""
-                noteTarget = s
-            } label: {
-                Label("备注", systemImage: "square.and.pencil")
-            }
-            Button(role: .destructive) {
-                store.remove(sourceUrl: s.sourceUrl)
-            } label: {
-                Label("卸载", systemImage: "trash")
-            }
+        if sourcesEmptyViewShown() != shown.isEmpty || tableView.backgroundView == nil && shown.isEmpty {
+            updateBackground()
+        }
+        tableView.reloadData()
+    }
+
+    private func sourcesEmptyViewShown() -> Bool {
+        tableView.backgroundView != nil
+    }
+
+    private func updateBackground() {
+        if shown.isEmpty {
+            let lb = UILabel()
+            let q = searchController.searchBar.text?.trimmingCharacters(in: .whitespaces) ?? ""
+            lb.text = q.isEmpty ? "还没有订阅源" : "没有匹配的订阅源"
+            lb.font = UIFont.systemFont(ofSize: 15)
+            lb.textColor = .secondaryLabel
+            lb.textAlignment = .center
+            tableView.backgroundView = lb
+        } else {
+            tableView.backgroundView = nil
         }
     }
 
-    var body: some View {
-        NavigationView {
-            List {
-                if store.sources.isEmpty {
-                    Text("还没有订阅源，点右上角「导入」粘贴订阅源 JSON 链接").foregroundColor(.secondary)
-                }
-                ForEach(store.sources) { s in
-                    sourceRow(s)
-                }
-                .onDelete { idx in
-                    let urls = idx.map { store.sources[$0].sourceUrl }
-                    for u in urls { store.remove(sourceUrl: u) }
-                }
-            }
-            .listStyle(.insetGrouped)
-            .navigationTitle("订阅源")
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    HStack(spacing: 14) {
-                        Button {
-                            layout.toggleGlobal()
-                        } label: {
-                            Image(systemName: layout.globalMode == "grid" ? "square.grid.2x2" : "list.bullet")
-                        }
-                        Button("导入") { showImport = true }
-                    }
-                }
-            }
-            .sheet(isPresented: $showImport) { SubImportView() }
-            .sheet(item: $noteTarget) { t in
-                VStack(spacing: 16) {
-                    Text("备注").font(.headline)
-                    TextField("给这个源写个备注", text: $noteText)
-                        .textFieldStyle(.roundedBorder)
-                        .padding(.horizontal)
-                    HStack(spacing: 12) {
-                        Button("取消") { noteTarget = nil }
-                        Button("保存") {
-                            store.setNote(t, noteText)
-                            noteTarget = nil
-                        }
-                        .buttonStyle(.borderedProminent)
-                    }
-                }
-                .padding(.vertical, 24)
-            }
+    func updateSearchResults(for searchController: UISearchController) {
+        refreshList()
+    }
+
+    override func numberOfSections(in tableView: UITableView) -> Int { 1 }
+
+    override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { shown.count }
+
+    override func tableView(_ tableView: UITableView, viewForHeaderInSection section: Int) -> UIView? {
+        guard let cell = tableView.dequeueReusableHeaderFooterView(
+            withIdentifier: String(describing: UITableViewHeaderFooterView.self)
+        ) else { return nil }
+        var config = SmallSectionHeaderConfiguration()
+        config.title = NSLocalizedString("INSTALLED", comment: "")
+        cell.contentConfiguration = config
+        return cell
+    }
+
+    override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+        guard let cell = tableView.dequeueReusableCell(
+            withIdentifier: "SourceTableViewCell", for: indexPath
+        ) as? SourceTableViewCell, shown.indices.contains(indexPath.row) else {
+            return UITableViewCell()
         }
-        .navigationViewStyle(.stack)
+        let s = shown[indexPath.row]
+        let ver = Int(s.str("version")) ?? 1
+        let rating: SourceInfo2.ContentRating = (s.rawDict["nsfw"] as? Int == 0) ? .safe : .nsfw
+        let info = SourceInfo2(
+            sourceId: s.sourceUrl,
+            iconUrl: nil,
+            name: SubText.noEmoji(s.sourceName),
+            lang: "zh",
+            version: ver,
+            contentRating: rating,
+            externalInfo: nil
+        )
+        cell.setSourceInfo(info)
+        return cell
+    }
+
+    override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        guard shown.indices.contains(indexPath.row) else { return }
+        tableView.deselectRow(at: indexPath, animated: true)
+        let s = shown[indexPath.row]
+        navigationController?.pushViewController(UIHostingController(rootView: SubSourceView(source: s)), animated: true)
+    }
+
+    override func tableView(
+        _ tableView: UITableView,
+        contextMenuConfigurationForRowAt indexPath: IndexPath,
+        point: CGPoint
+    ) -> UIContextMenuConfiguration? {
+        guard shown.indices.contains(indexPath.row) else { return nil }
+        let s = shown[indexPath.row]
+        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
+            guard let self = self else { return nil }
+            let pinTitle = (s.pinned ?? false) ? "取消置顶" : "置顶"
+            let pinAction = UIAction(title: pinTitle, image: UIImage(systemName: "arrow.up")) { _ in
+                self.store.togglePin(s)
+            }
+            let noteAction = UIAction(title: "备注", image: UIImage(systemName: "square.and.pencil")) { _ in
+                self.showNoteEditor(for: s)
+            }
+            let delAction = UIAction(title: "卸载", image: UIImage(systemName: "trash"), attributes: .destructive) { _ in
+                self.store.remove(sourceUrl: s.sourceUrl)
+            }
+            return UIMenu(children: [pinAction, noteAction, delAction])
+        }
+    }
+
+    private func showNoteEditor(for s: SubSource) {
+        let alert = UIAlertController(title: "备注", message: nil, preferredStyle: .alert)
+        alert.addTextField { tf in
+            tf.placeholder = s.sourceName
+            tf.text = s.note ?? ""
+        }
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        alert.addAction(UIAlertAction(title: "保存", style: .default) { [weak self, weak alert] _ in
+            let txt = alert?.textFields?.first?.text ?? ""
+            self?.store.setNote(s, txt)
+        })
+        present(alert, animated: true)
     }
 }
 

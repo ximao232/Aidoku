@@ -326,6 +326,18 @@ class SettingsViewController: SettingsTableViewController {
         })
     }
 
+    override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+        if let item = items[indexPath.section].items?[indexPath.row], item.key == "Cache.sizeInfo" {
+            let cell = UITableViewCell(style: .value1, reuseIdentifier: "CacheSizeValueCell")
+            cell.textLabel?.text = item.title
+            cell.detailTextLabel?.text = SubImageCacheCleaner.formattedSize()
+            cell.detailTextLabel?.textColor = .secondaryLabel
+            cell.selectionStyle = .none
+            return cell
+        }
+        return super.tableView(tableView, cellForRowAt: indexPath)
+    }
+
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
@@ -381,6 +393,12 @@ extension SettingsViewController {
     override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         if let item = items[indexPath.section].items?[indexPath.row] {
             switch item.key {
+        case "Cache.clearButton":
+            present(CacheClearConfirmController(onClear: { [weak self] in
+                SubImageCacheCleaner.clearAll {
+                    self?.tableView.reloadData()
+                }
+            }), animated: false)
         case "SubDiag.show":
             present(UIHostingController(rootView: SubDiagView()), animated: true)
             case "About.about":
@@ -561,25 +579,36 @@ extension SettingsViewController {
         let browseTitle = NSLocalizedString("BROWSE", comment: "")
         let readerTitle = NSLocalizedString("READER", comment: "")
 
-        var visible: [SettingItem] = []
-        for var group in self.items {
-            let t = group.title ?? ""
-            if t == aboutTitle {
-                group.items = group.items?.filter { $0.key == "About.about" }
-                visible.append(group)
-            } else if t == generalTitle {
-                group.items = group.items?.filter {
-                    $0.key == "General.appearance" || $0.key == "General.useSystemAppearance"
-                }
-                visible.append(group)
-            } else if t == browseTitle || t == readerTitle {
-                visible.append(group)
+        var aboutG: SettingItem?
+        var generalG: SettingItem?
+        var browseG: SettingItem?
+        var readerG: SettingItem?
+        for g in self.items {
+            switch g.title ?? "" {
+            case aboutTitle: aboutG = g
+            case generalTitle: generalG = g
+            case browseTitle: browseG = g
+            case readerTitle: readerG = g
+            default: break
             }
         }
-        let diagGroup = SettingItem(type: "group", title: "诊断", items: [
+
+        var mergedGeneral = generalG ?? SettingItem(type: "group", title: generalTitle, items: [])
+        let keepKeys = ["General.appearance", "General.useSystemAppearance"]
+        let appearanceItems = (generalG?.items ?? []).filter { keepKeys.contains($0.key ?? "") }
+        mergedGeneral.items = appearanceItems + (browseG?.items ?? []) + (readerG?.items ?? [])
+
+        var mergedAbout = aboutG ?? SettingItem(type: "group", title: aboutTitle, items: [])
+        let aboutItems = (aboutG?.items ?? []).filter { $0.key == "About.about" }
+        mergedAbout.items = aboutItems + [
             SettingItem(type: "button", key: "SubDiag.show", title: "诊断日志")
+        ]
+
+        let cacheGroup = SettingItem(type: "group", title: "缓存", items: [
+            SettingItem(type: "button", key: "Cache.sizeInfo", title: "图片缓存占用"),
+            SettingItem(type: "button", key: "Cache.clearButton", title: "清空缓存")
         ])
-        visible.append(diagGroup)
-        self.items = visible
+
+        self.items = [mergedGeneral, cacheGroup, mergedAbout]
     }
 }

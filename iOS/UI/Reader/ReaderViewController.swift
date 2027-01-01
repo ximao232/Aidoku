@@ -42,6 +42,10 @@ class ReaderViewController: BaseObservingViewController {
     }()
 
     var statusBarHidden = false
+    private var readerLandscapeLocked = false
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
+        readerLandscapeLocked ? .landscape : .portrait
+    }
 
     override var preferredStatusBarUpdateAnimation: UIStatusBarAnimation {
         UIStatusBarAnimation.fade
@@ -84,10 +88,10 @@ class ReaderViewController: BaseObservingViewController {
         ]
         navigationItem.rightBarButtonItems = [
             UIBarButtonItem(
-                image: UIImage(systemName: "ellipsis"),
+                image: UIImage(systemName: "rotate.right"),
                 style: .plain,
-                target: nil,
-                action: nil
+                target: self,
+                action: #selector(toggleReaderOrientation)
             ),
             UIBarButtonItem(
                 image: UIImage(systemName: "textformat.size"),
@@ -96,7 +100,6 @@ class ReaderViewController: BaseObservingViewController {
                 action: #selector(openReaderSettings)
             )
         ]
-        navigationItem.rightBarButtonItems?.first?.isEnabled = false
 
         // fix navbar being clear
         let navigationBarAppearance = UINavigationBarAppearance()
@@ -176,6 +179,10 @@ class ReaderViewController: BaseObservingViewController {
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        if readerLandscapeLocked, isMovingFromParent || isBeingDismissed || navigationController?.isBeingDismissed == true {
+            readerLandscapeLocked = false
+            SubOrientation.set(.portrait)
+        }
         guard currentPage >= 1 else { return }
         updateReadPosition()
     }
@@ -473,6 +480,25 @@ extension ReaderViewController {
             } completion: { _ in
                 navigationController.toolbar.isHidden = true
             }
+        }
+    }
+}
+
+
+extension ReaderViewController {
+    @objc func toggleReaderOrientation() {
+        readerLandscapeLocked.toggle()
+        let item = navigationItem.rightBarButtonItems?.first
+        if readerLandscapeLocked {
+            item?.image = UIImage(systemName: "rotate.left")
+            item?.tintColor = UIColor(red: 1.0, green: 0.29, blue: 0.55, alpha: 1.0)
+            SubOrientation.set(.landscapeRight)
+            hideBars()
+        } else {
+            item?.image = UIImage(systemName: "rotate.right")
+            item?.tintColor = nil
+            SubOrientation.set(.portrait)
+            showBars()
         }
     }
 }

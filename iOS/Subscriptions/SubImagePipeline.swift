@@ -436,3 +436,199 @@ struct UniversalImageDecoder: ImageDecoding {
         throw ImageDecodingError.unknown
     }
 }
+
+
+final class SubImageCacheCleaner {
+    private static func collectDirs(named target: String, in rootDir: URL, depth: Int, into out: inout [URL]) {
+        guard depth > 0 else { return }
+        let fm = FileManager.default
+        guard let subs = try? fm.contentsOfDirectory(at: rootDir, includingPropertiesForKeys: [.isDirectoryKey], options: .skipsHiddenFiles) else { return }
+        for u in subs {
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: u.path, isDirectory: &isDir), isDir.boolValue else { continue }
+            if u.lastPathComponent == target {
+                out.append(u)
+            } else {
+                collectDirs(named: target, in: u, depth: depth - 1, into: &out)
+            }
+        }
+    }
+
+    private static func nukeDataDirs() -> [URL] {
+        let fm = FileManager.default
+        var found: [URL] = []
+        if let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first {
+            collectDirs(named: "xyz.skitty.Aidoku.datacache", in: caches, depth: 4, into: &found)
+        }
+        return found
+    }
+
+    private static func dirBytes(_ url: URL) -> UInt64 {
+        let fm = FileManager.default
+        guard let en = fm.enumerator(at: url, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey], options: .skipsHiddenFiles) else { return 0 }
+        var sum: UInt64 = 0
+        for case let f as URL in en {
+            if let v = try? f.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]), v.isRegularFile == true, let sz = v.fileSize {
+                sum += UInt64(sz)
+            }
+        }
+        return sum
+    }
+
+    static func currentBytes() -> UInt64 {
+        var total: UInt64 = UInt64(max(0, URLCache.shared.currentDiskUsage))
+        for d in nukeDataDirs() { total += dirBytes(d) }
+        return total
+    }
+
+    static func formattedSize() -> String {
+        let b = currentBytes()
+        return ByteCountFormatter.string(fromByteCount: Int64(b), countStyle: .file)
+    }
+
+    static func clearAll(completion: @escaping () -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            ImagePipeline.shared.cache.removeAll()
+            URLCache.shared.removeAllCachedResponses()
+            for d in nukeDataDirs() {
+                if let items = try? FileManager.default.contentsOfDirectory(atPath: d.path) {
+                    for f in items {
+                        try? FileManager.default.removeItem(atPath: (d.path as NSString).appendingPathComponent(f))
+                    }
+                }
+            }
+            SubCover.clearAllCache()
+            DispatchQueue.main.async { completion() }
+        }
+    }
+}
+
+final class CacheClearConfirmController: UIViewController {
+    private let onClear: () -> Void
+    private let cardView = UIView()
+    private let contentView = UIView()
+
+    init(onClear: @escaping () -> Void) {
+        self.onClear = onClear
+        super.init(nibName: nil, bundle: nil)
+        modalPresentationStyle = .overFullScreen
+        modalTransitionStyle = .crossDissolve
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = UIColor.black.withAlphaComponent(0.35)
+
+        let tap = UITapGestureRecognizer(target: self, action: #selector(bgTapped(_:)))
+        tap.delegate = self
+        view.addGestureRecognizer(tap)
+
+        cardView.backgroundColor = .systemBackground
+        cardView.layer.cornerRadius = 14
+        cardView.layer.cornerCurve = .continuous
+        cardView.translatesAutoresizingMaskIntoConstraints = false
+        contentView.translatesAutoresizingMaskIntoConstraints = false
+        cardView.addSubview(contentView)
+        view.addSubview(cardView)
+
+        let titleLb = UILabel()
+        titleLb.text = "清除本地图片缓存？"
+        titleLb.font = UIFont.systemFont(ofSize: 17, weight: .semibold)
+        titleLb.textAlignment = .center
+
+        let msgLb = UILabel()
+        msgLb.text = "清空所有封面与图片缓存，源和漫画数据不受影响。"
+        msgLb.font = UIFont.systemFont(ofSize: 13)
+        msgLb.textColor = .secondaryLabel
+        msgLb.textAlignment = .center
+        msgLb.numberOfLines = 0
+
+        let textStack = UIStackView(arrangedSubviews: [titleLb, msgLb])
+        textStack.axis = .vertical
+        textStack.spacing = 10
+        textStack.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(textStack)
+
+        let line = UIView()
+        line.backgroundColor = .separator
+        line.translatesAutoresizingMaskIntoConstraints = false
+        cardView.addSubview(line)
+
+        let clearBtn = UIButton(type: .system)
+        clearBtn.setTitle("清除", for: .normal)
+        clearBtn.setTitleColor(.systemRed, for: .normal)
+        clearBtn.titleLabel?.font = UIFont.systemFont(ofSize: 17)
+        clearBtn.addTarget(self, action: #selector(clearTapped), for: .touchUpInside)
+
+        let cancelBtn = UIButton(type: .system)
+        cancelBtn.setTitle("取消", for: .normal)
+        cancelBtn.setTitleColor(.label, for: .normal)
+        cancelBtn.titleLabel?.font = UIFont.systemFont(ofSize: 17, weight: .medium)
+        cancelBtn.addTarget(self, action: #selector(cancelTapped), for: .touchUpInside)
+
+        let btnStack = UIStackView(arrangedSubviews: [clearBtn, cancelBtn])
+        btnStack.axis = .horizontal
+        btnStack.distribution = .fillEqually
+        btnStack.translatesAutoresizingMaskIntoConstraints = false
+        cardView.addSubview(btnStack)
+
+        let sep = UIView()
+        sep.backgroundColor = .separator
+        sep.translatesAutoresizingMaskIntoConstraints = false
+        cardView.addSubview(sep)
+
+        NSLayoutConstraint.activate([
+            cardView.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            cardView.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            cardView.widthAnchor.constraint(equalToConstant: 286),
+            contentView.topAnchor.constraint(equalTo: cardView.topAnchor, constant: 20),
+            contentView.leadingAnchor.constraint(equalTo: cardView.leadingAnchor, constant: 16),
+            contentView.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -16),
+            contentView.bottomAnchor.constraint(equalTo: line.topAnchor, constant: -18),
+
+            textStack.topAnchor.constraint(equalTo: contentView.topAnchor),
+            textStack.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+            textStack.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
+            textStack.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
+
+            line.leadingAnchor.constraint(equalTo: cardView.leadingAnchor),
+            line.trailingAnchor.constraint(equalTo: cardView.trailingAnchor),
+            line.heightAnchor.constraint(equalToConstant: 0.5),
+
+            btnStack.topAnchor.constraint(equalTo: line.bottomAnchor),
+            btnStack.leadingAnchor.constraint(equalTo: cardView.leadingAnchor),
+            btnStack.trailingAnchor.constraint(equalTo: cardView.trailingAnchor),
+            btnStack.bottomAnchor.constraint(equalTo: cardView.bottomAnchor),
+            btnStack.heightAnchor.constraint(equalToConstant: 48),
+
+            sep.centerXAnchor.constraint(equalTo: cardView.centerXAnchor),
+            sep.topAnchor.constraint(equalTo: btnStack.topAnchor),
+            sep.bottomAnchor.constraint(equalTo: btnStack.bottomAnchor),
+            sep.widthAnchor.constraint(equalToConstant: 0.5)
+        ])
+    }
+
+    @objc private func bgTapped(_ g: UITapGestureRecognizer) {
+        dismiss(animated: true)
+    }
+
+    @objc private func cancelTapped() {
+        dismiss(animated: true)
+    }
+
+    @objc private func clearTapped() {
+        onClear()
+        dismiss(animated: true)
+    }
+}
+
+extension CacheClearConfirmController: UIGestureRecognizerDelegate {
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        let p = touch.location(in: view)
+        return !cardView.frame.contains(p)
+    }
+}

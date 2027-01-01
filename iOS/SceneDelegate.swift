@@ -23,7 +23,7 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         let tabController = UITabBarController()
         let libraryViewController = UINavigationController(rootViewController: LibraryViewController())
         let browseViewController = UINavigationController(rootViewController: BrowseViewController())
-        let historyViewController = UIHostingController(rootView: SubscriptionRootView())
+        let historyViewController = UINavigationController(rootViewController: SubSourceHomeController())
         let searchViewController = UIHostingController(rootView: SubFavView())
         let settingsViewController = UINavigationController(rootViewController: SettingsViewController())
         libraryViewController.tabBarItem = UITabBarItem(

@@ -85,6 +85,20 @@ enum SubCover {
         diskDir?.appendingPathComponent(sha256Hex(key) + ".jpg")
     }
 
+    static func clearAllCache() {
+        memCache.removeAllObjects()
+        reasonLock.lock()
+        reasons.removeAll()
+        reasonLock.unlock()
+        ioQueue.sync {
+            if let dir = diskDir, let items = try? FileManager.default.contentsOfDirectory(atPath: dir.path) {
+                for f in items {
+                    try? FileManager.default.removeItem(atPath: (dir.path as NSString).appendingPathComponent(f))
+                }
+            }
+        }
+    }
+
     static func cacheKey(_ url: String, _ decodeJS: String, _ xorKey: Int) -> String {
         "\(xorKey)|\(decodeJS)|\(url)"
     }
