@@ -15,6 +15,7 @@
     "ruleTitle": "@js:result.title",
     "ruleLink": "@js:result.link",
     "ruleImage": "@js:result.image",
+    "coverDecodeJs": "AES/CBC \"f5d965df75336270\" \"97b60394abc2fbe1\"",
     "rulePubDate": "@js:result.pub",
     "ruleDescription": "@js:result.desc",
     "ruleContent": "@js:\n(function(){ var b = String(baseUrl || \"\"); var m = b.match(/\\/t\\/(\\d+)/); if (m) return CG51_CONTENT_DETAIL(m[1]); m = b.match(/\\/v\\/(\\d+)/); if (m) return CG51_VIDEO_CONTENT(m[1]); return \"\"; })()"
