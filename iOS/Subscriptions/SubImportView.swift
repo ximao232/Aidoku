@@ -99,7 +99,7 @@ struct SubImportView: View {
                             ProgressView()
                         } else {
                             Button("读取") { loadFromURL(urlText) }
-                                .font(.subheadline).bold()
+                                .font(.subheadline).fontWeight(.bold)
                         }
                     }
                     HStack(spacing: 10) {
@@ -151,7 +151,7 @@ struct SubImportView: View {
                                 Spacer()
                                 let isUpdate = store.sources.contains { $0.sourceUrl == s.sourceUrl }
                                 Text(isUpdate ? "更新" : "新源")
-                                    .font(.caption2).bold()
+                                    .font(.caption2).fontWeight(.bold)
                                     .padding(.horizontal, 8).padding(.vertical, 4)
                                     .background(isUpdate ? Color.blue.opacity(0.14) : Color.green.opacity(0.14))
                                     .foregroundColor(isUpdate ? .blue : .green)
@@ -163,7 +163,7 @@ struct SubImportView: View {
                             commitImport()
                         } label: {
                             Text("导入 \(found.count) 个源")
-                                .font(.body).bold()
+                                .font(.body).fontWeight(.bold)
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 6)
                         }
@@ -181,7 +181,7 @@ struct SubImportView: View {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     if !found.isEmpty {
                         Button("导入") { commitImport() }
-                            .bold()
+                            .fontWeight(.bold)
                     }
                 }
             }
