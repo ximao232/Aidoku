@@ -358,6 +358,19 @@ final class F91Decrypt {
 final class HTTP1Fetcher: @unchecked Sendable {
     static let shared = HTTP1Fetcher()
 
+    func fetch(_ request: URLRequest, completion: @escaping (HTTPURLResponse?, Data, Error?) -> Void) {
+        guard let url = request.url else {
+            completion(nil, Data(), NSError(domain: "HTTP1Fetcher", code: -1)); return
+        }
+        let st = State(request: request, url: url, timeout: 40, completion: completion)
+        st.start()
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + st.timeout) { [weak st] in
+            guard let st else { return }
+            st.finish(nil, Data(), NSError(domain: "HTTP1Fetcher", code: -1001,
+                                           userInfo: [NSLocalizedDescriptionKey: "timeout"]))
+        }
+    }
+
     final class State {
         var request: URLRequest
         var url: URL
@@ -486,7 +499,7 @@ final class HTTP1Fetcher: @unchecked Sendable {
                 else if c.contains("deflate"), let out = Self.zlibRawDecode(bodyData) { bodyData = out }
             }
             let response = HTTPURLResponse(url: url, statusCode: code, httpVersion: "HTTP/1.1",
-                                           headerFields: headers as [AnyHashable: Any])
+                                           headerFields: headers)
             if [301, 302, 303, 307, 308].contains(code), redirects < 5, let loc = headers["location"] {
                 guard let target = URL(string: loc, relativeTo: url)?.absoluteURL else {
                     finish(response, bodyData, nil); return
@@ -570,6 +583,7 @@ final class CombinedImageLoader: DataLoading, @unchecked Sendable {
     init(inner: DataLoader) { self.inner = inner }
 
     final class Box: Cancellable, @unchecked Sendable {
+        let inner: DataLoader
         let request: URLRequest
         let didReceiveData: (Data, URLResponse) -> Void
         let completion: (Error?) -> Void
@@ -578,7 +592,8 @@ final class CombinedImageLoader: DataLoading, @unchecked Sendable {
         var resp: URLResponse?
         var cancelled = false
 
-        init(request: URLRequest, didReceiveData: @escaping (Data, URLResponse) -> Void, completion: @escaping (Error?) -> Void) {
+        init(inner: DataLoader, request: URLRequest, didReceiveData: @escaping (Data, URLResponse) -> Void, completion: @escaping (Error?) -> Void) {
+            self.inner = inner
             self.request = request
             self.didReceiveData = didReceiveData
             self.completion = completion
@@ -624,7 +639,7 @@ final class CombinedImageLoader: DataLoading, @unchecked Sendable {
     func loadData(with request: URLRequest,
                   didReceiveData: @escaping (Data, URLResponse) -> Void,
                   completion: @escaping (Error?) -> Void) -> any Cancellable {
-        let b = Box(request: request, didReceiveData: didReceiveData, completion: completion)
+        let b = Box(inner: inner, request: request, didReceiveData: didReceiveData, completion: completion)
         b.start()
         return b
     }
