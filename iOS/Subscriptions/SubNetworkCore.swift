@@ -128,7 +128,7 @@ enum SubHTTP {
         HTTP1Fetcher.shared.fetch(req, timeout: timeout) { resp2, d2, err2 in
             let code2 = resp2?.statusCode ?? 0
             var hdrs2: [String: String] = [:]
-            if let rh = resp2?.allHeaderFields { for (k, v) in rh { hdrs2[k.lowercased()] = "\(v)" } }
+            if let rh = resp2?.allHeaderFields { for (k, v) in rh { hdrs2["\(k)".lowercased()] = "\(v)" } }
             fbResult = SubHTTPResult(code: code2, text: SubText.decode(d2), headers: hdrs2, data: d2, error: err2?.localizedDescription)
             sem2.signal()
         }
