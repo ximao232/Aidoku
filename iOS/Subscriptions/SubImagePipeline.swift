@@ -226,11 +226,13 @@ final class HTTP1Fetcher: @unchecked Sendable {
             let raw = d.subdata(in: 10..<(d.count - 8))
             var out = Data(count: d.count * 8)
             for _ in 0..<4 {
+                let outCount = out.count
+                let rawCount = raw.count
                 let n = out.withUnsafeMutableBytes { dst -> Int in
                     guard let base = dst.baseAddress else { return 0 }
                     return raw.withUnsafeBytes { src -> Int in
                         guard let sb = src.baseAddress else { return 0 }
-                        return compression_decode_buffer(base.assumingMemoryBound(to: UInt8.self), out.count, sb.assumingMemoryBound(to: UInt8.self), raw.count, nil, COMPRESSION_ZLIB)
+                        return compression_decode_buffer(base.assumingMemoryBound(to: UInt8.self), outCount, sb.assumingMemoryBound(to: UInt8.self), rawCount, nil, COMPRESSION_ZLIB)
                     }
                 }
                 if n == 0 { return nil }
