@@ -18,6 +18,7 @@ class MangaViewModel {
     var sortAscending: Bool = false
     var filters: [ChapterFilterOption] = []
     var langFilter: String?
+    var chapterError: String?
 
     func loadChapterList(manga: Manga) async {
         let inLibrary = await CoreDataManager.shared.container.performBackgroundTask { context in
@@ -38,7 +39,13 @@ class MangaViewModel {
         } else {
             // load from source
             guard let source = SourceManager.shared.source(for: manga.sourceId) else { return }
-            chapterList = (try? await source.getChapterList(manga: manga)) ?? []
+            do {
+                chapterList = try await source.getChapterList(manga: manga)
+                chapterError = nil
+            } catch {
+                chapterList = []
+                chapterError = error.localizedDescription
+            }
         }
 
         await filterChapterList(manga: manga)

@@ -19,6 +19,7 @@ struct ChapterListHeaderConfiguration: UIContentConfiguration {
     weak var delegate: ChapterSortDelegate?
 
     var chapterCount = 0
+    var chapterError: String?
     var sortOption: ChapterSortOption = .sourceOrder
     var sortAscending = false
     var filters: [ChapterFilterOption] = []
@@ -94,7 +95,8 @@ class ChapterListHeaderContentView: UIView, UIContentView {
     func configure() {
         guard let configuration = configuration as? ChapterListHeaderConfiguration else { return }
         if configuration.chapterCount == 0 {
-            titleLabel.text = NSLocalizedString("NO_CHAPTERS", comment: "")
+            titleLabel.text = configuration.chapterError ?? NSLocalizedString("NO_CHAPTERS", comment: "")
+            titleLabel.numberOfLines = configuration.chapterError == nil ? 1 : 3
         } else {
             titleLabel.text = "\(configuration.chapterCount) chapters"
         }

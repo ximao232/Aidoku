@@ -38,6 +38,10 @@ class MangaViewController: BaseTableViewController {
         fatalError("init(coder:) has not been implemented")
     }
 
+    deinit {
+        SourceManager.shared.source(for: manga.sourceId)?.cancelPendingOperations()
+    }
+
     override func configure() {
         super.configure()
 
@@ -863,6 +867,7 @@ extension MangaViewController {
         var config = ChapterListHeaderConfiguration()
         config.delegate = self
         config.chapterCount = viewModel.chapterList.count
+        config.chapterError = viewModel.chapterError
         config.sortOption = viewModel.sortMethod
         config.sortAscending = viewModel.sortAscending
         config.filters = viewModel.filters

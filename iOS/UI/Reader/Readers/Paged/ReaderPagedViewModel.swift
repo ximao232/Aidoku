@@ -39,6 +39,8 @@ class ReaderPagedViewModel {
         ])
     }
 
+    var lastError: String?
+
     func loadPages(chapter: Chapter) async {
         if preloadedChapter == chapter {
             pages = preloadedPages
@@ -50,7 +52,13 @@ class ReaderPagedViewModel {
                 preloadedPages = pages
             }
             self.chapter = chapter
-            pages = (try? await SourceManager.shared.source(for: chapter.sourceId)?.getPageList(chapter: chapter)) ?? []
+            do {
+                pages = try await SourceManager.shared.source(for: chapter.sourceId)?.getPageList(chapter: chapter) ?? []
+                lastError = nil
+            } catch {
+                pages = []
+                lastError = error.localizedDescription
+            }
         }
     }
 

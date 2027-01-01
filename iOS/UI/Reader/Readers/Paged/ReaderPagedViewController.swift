@@ -277,7 +277,7 @@ extension ReaderPagedViewController: ReaderReaderDelegate {
         if viewModel.pages.isEmpty {
             let alert = UIAlertController(
                 title: NSLocalizedString("FAILED_CHAPTER_LOAD", comment: ""),
-                message: NSLocalizedString("FAILED_CHAPTER_LOAD_INFO", comment: ""),
+                message: viewModel.lastError ?? NSLocalizedString("FAILED_CHAPTER_LOAD_INFO", comment: ""),
                 preferredStyle: .alert
             )
             alert.addAction(UIAlertAction(title: NSLocalizedString("OK", comment: ""), style: .cancel))

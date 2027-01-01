@@ -329,23 +329,27 @@ extension Source {
     func fetchSearchManga(query: String, filters: [FilterBase] = [], page: Int = 1) async throws -> MangaPageResult {
         var newFilters = filters
         newFilters.append(TitleFilter(value: query))
-        return await actor.getMangaList(filters: newFilters, page: page)
+        return try await actor.getMangaList(filters: newFilters, page: page)
     }
 
     func getMangaList(filters: [FilterBase], page: Int = 1) async throws -> MangaPageResult {
-        await actor.getMangaList(filters: filters, page: page)
+        return try await actor.getMangaList(filters: filters, page: page)
     }
 
     func getMangaListing(listing: Listing, page: Int = 1) async throws -> MangaPageResult {
-        await actor.getMangaListing(listing: listing, page: page)
+        return try await actor.getMangaListing(listing: listing, page: page)
     }
 
     func getMangaDetails(manga: Manga) async throws -> Manga {
         try await actor.getMangaDetails(manga: manga)
     }
 
+    func cancelPendingOperations() {
+        actor.cancelPending()
+    }
+
     func getChapterList(manga: Manga) async throws -> [Chapter] {
-        await actor.getChapterList(manga: manga)
+        try await actor.getChapterList(manga: manga)
     }
 
     func getPageList(chapter: Chapter, skipDownloadedCheck: Bool = false) async throws -> [Page] {
@@ -354,7 +358,7 @@ extension Source {
                 return await DownloadManager.shared.getDownloadedPages(for: chapter)
             }
         }
-        return await actor.getPageList(chapter: chapter)
+        return try await actor.getPageList(chapter: chapter)
     }
 
     func getImageRequest(url: String) async throws -> WasmRequestObject {

@@ -71,7 +71,9 @@ class WasmNet: WasmImports {
 
     var globalStore: WasmGlobalStore
 
-    let semaphore = DispatchSemaphore(value: 0)
+    var semaphore = WasmWaitGate()
+    private let reqLock = NSLock()
+    private var reqGen = 0
 
     var rateLimit: Int = -1 // how many requests to let through during the period
     var period: TimeInterval = 60 // seconds in the rate limit period
@@ -137,18 +139,30 @@ extension WasmNet {
     func performRequest(_ urlRequest: URLRequest, cloudflare: Bool = true) -> WasmResponseObject? {
         // check rate limit
         if self.isRateLimited() {
-            return WasmResponseObject(statusCode: 429) // HTTP 429: too many requests
+            return WasmResponseObject(statusCode: 429)
         }
 
-        guard let request = modifyRequest(urlRequest) else { return nil }
+        guard var request = modifyRequest(urlRequest) else { return nil }
+        if request.timeoutInterval <= 0 || request.timeoutInterval > 25 {
+            request.timeoutInterval = 20
+        }
 
-        WasmNetInsecureSession.dataTask(with: request) { data, response, error in
+        let gate = WasmWaitGate()
+        reqLock.lock()
+        reqGen += 1
+        let myGen = reqGen
+        self.semaphore = gate
+        self.storedResponse = nil
+        reqLock.unlock()
+
+        let t0 = Date()
+        let task = WasmNetInsecureSession.dataTask(with: request) { [weak self] data, response, error in
+            guard let self else { gate.signal(); return }
             self.incrementRequest()
 
             let headers = ((response as? HTTPURLResponse)?.allHeaderFields as? [String: String]) ?? [:]
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1
 
-            // check for cloudflare block
             if cloudflare && headers["Server"] == "cloudflare" && (code == 503 || code == 403 || code == 429) {
                 DispatchQueue.main.async {
                     let request = request
@@ -156,16 +170,30 @@ extension WasmNet {
                     handler.load()
                 }
             } else {
-                self.storedResponse = WasmResponseObject(data: data, response: response, error: error)
-                self.semaphore.signal()
+                let obj = WasmResponseObject(data: data, response: response, error: error)
+                self.reqLock.lock()
+                if self.reqGen == myGen { self.storedResponse = obj }
+                self.reqLock.unlock()
+                gate.signal()
             }
-        }.resume()
+            let ms = Int(Date().timeIntervalSince(t0) * 1000)
+            if error != nil || code <= 0 || code >= 400 {
+                let why = error?.localizedDescription ?? ("HTTP \(code)")
+                WasmDiag.shared.log("WASM-HTTP", "\(code) (\(ms)ms) \(String(why.prefix(50))) \(WasmDiag.shortURL(request.url?.absoluteString ?? ""))")
+            }
+        }
+        task.resume()
 
-        self.semaphore.wait()
-
-        let response = storedResponse
-        storedResponse = nil
-        return response
+        if gate.wait(timeout: .now() + 30) {
+            reqLock.lock()
+            let r = self.storedResponse
+            reqLock.unlock()
+            return r
+        }
+        task.cancel()
+        WasmDiag.shared.log("WASM-HTTP", "timeout(30s) \(WasmDiag.shortURL(request.url?.absoluteString ?? ""))")
+        let err = NSError(domain: "WasmNet", code: -1001, userInfo: [NSLocalizedDescriptionKey: "网络请求超时(30秒)"])
+        return WasmResponseObject(data: nil, response: nil, error: err)
     }
 
     func isRateLimited() -> Bool {
@@ -373,3 +401,22 @@ final class WasmNetTrustDelegate: NSObject, URLSessionDelegate {
 }
 
 let WasmNetInsecureSession = URLSession(configuration: .default, delegate: WasmNetTrustDelegate(), delegateQueue: nil)
+
+final class WasmWaitGate {
+    private let lock = NSLock()
+    private var fired = false
+    private let sem = DispatchSemaphore(value: 0)
+
+    func signal() {
+        lock.lock()
+        if !fired {
+            fired = true
+            sem.signal()
+        }
+        lock.unlock()
+    }
+
+    func wait(timeout: DispatchTime) -> Bool {
+        sem.wait(timeout: timeout) == .success
+    }
+}
