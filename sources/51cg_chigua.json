@@ -17,6 +17,6 @@
     "ruleImage": "@js:result.image",
     "rulePubDate": "@js:result.pub",
     "ruleDescription": "@js:result.desc",
-    "ruleContent": "@js:\n(function(){ var m = String(baseUrl || \"\").match(/\\/t\\/(\\d+)/); if (!m) return \"\"; return CG51_CONTENT_DETAIL(m[1]); })()"
+    "ruleContent": "@js:\n(function(){ var b = String(baseUrl || \"\"); var m = b.match(/\\/t\\/(\\d+)/); if (m) return CG51_CONTENT_DETAIL(m[1]); m = b.match(/\\/v\\/(\\d+)/); if (m) return CG51_VIDEO_CONTENT(m[1]); return \"\"; })()"
   }
 ]
