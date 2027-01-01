@@ -99,7 +99,7 @@ struct SubImportView: View {
                             ProgressView()
                         } else {
                             Button("读取") { loadFromURL(urlText) }
-                                .font(.subheadline).fontWeight(.bold)
+                                .font(.subheadline.bold())
                         }
                     }
                     HStack(spacing: 10) {
@@ -163,7 +163,7 @@ struct SubImportView: View {
                             commitImport()
                         } label: {
                             Text("导入 \(found.count) 个源")
-                                .font(.body).fontWeight(.bold)
+                                .font(.body.bold())
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 6)
                         }
@@ -181,7 +181,7 @@ struct SubImportView: View {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     if !found.isEmpty {
                         Button("导入") { commitImport() }
-                            .fontWeight(.bold)
+                            .font(.headline)
                     }
                 }
             }
