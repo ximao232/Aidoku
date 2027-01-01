@@ -239,12 +239,12 @@ final class CombinedImageLoader: DataLoading, @unchecked Sendable {
 
     init(inner: DataLoader) { self.inner = inner }
 
-    final class Box: Cancellable, @unchecked Sendable {
+    final class Box: Nuke.Cancellable, @unchecked Sendable {
         let inner: DataLoader
         let request: URLRequest
         let didReceiveData: (Data, URLResponse) -> Void
         let completion: (Error?) -> Void
-        var innerTask: (any Cancellable)?
+        var innerTask: (any Nuke.Cancellable)?
         var buffer = Data()
         var resp: URLResponse?
         var cancelled = false
@@ -317,7 +317,7 @@ final class CombinedImageLoader: DataLoading, @unchecked Sendable {
 
     func loadData(with request: URLRequest,
                   didReceiveData: @escaping (Data, URLResponse) -> Void,
-                  completion: @escaping (Error?) -> Void) -> any Cancellable {
+                  completion: @escaping (Error?) -> Void) -> any Nuke.Cancellable {
         let b = Box(inner: inner, request: request, didReceiveData: didReceiveData, completion: completion)
         b.start()
         return b

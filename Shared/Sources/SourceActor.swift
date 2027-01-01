@@ -49,7 +49,7 @@ actor SourceActor {
         return try await exec.run {
             let filterDescriptor = store.storeStdValue(filters)
             defer { store.removeStdValue(filterDescriptor) }
-            let desc = try store.vm.call("get_manga_list", filterDescriptor, Int32(page))
+            let desc: Int32 = try store.vm.call("get_manga_list", filterDescriptor, Int32(page))
             guard desc >= 0, let result = store.readStdValue(desc) as? MangaPageResult else {
                 store.removeStdValue(desc)
                 throw SourceError.vmCallFailed("get_manga_list")
@@ -64,7 +64,7 @@ actor SourceActor {
         return try await exec.run {
             let listingDescriptor = store.storeStdValue(listing)
             defer { store.removeStdValue(listingDescriptor) }
-            let desc = try store.vm.call("get_manga_listing", listingDescriptor, Int32(page))
+            let desc: Int32 = try store.vm.call("get_manga_listing", listingDescriptor, Int32(page))
             guard desc >= 0, let result = store.readStdValue(desc) as? MangaPageResult else {
                 store.removeStdValue(desc)
                 throw SourceError.vmCallFailed("get_manga_listing")
@@ -79,7 +79,7 @@ actor SourceActor {
         return try await exec.run {
             let mangaDescriptor = store.storeStdValue(manga)
             defer { store.removeStdValue(mangaDescriptor) }
-            let resultDesc = try store.vm.call("get_manga_details", mangaDescriptor)
+            let resultDesc: Int32 = try store.vm.call("get_manga_details", mangaDescriptor)
             guard resultDesc >= 0, let manga = store.readStdValue(resultDesc) as? Manga else {
                 store.removeStdValue(resultDesc)
                 throw SourceError.missingValue
@@ -96,14 +96,8 @@ actor SourceActor {
             defer { store.removeStdValue(mangaDescriptor) }
             store.chapterCounter = 0
             store.currentManga = manga.id
-            let desc: Int32
-            do {
-                desc = try store.vm.call("get_chapter_list", mangaDescriptor)
-            } catch {
-                store.chapterCounter = 0
-                throw error
-            }
-            store.chapterCounter = 0
+            defer { store.chapterCounter = 0 }
+            let desc: Int32 = try store.vm.call("get_chapter_list", mangaDescriptor)
             guard desc >= 0, var chapters = store.readStdValue(desc) as? [Chapter] else {
                 store.removeStdValue(desc)
                 throw SourceError.vmCallFailed("get_chapter_list")
@@ -119,7 +113,7 @@ actor SourceActor {
         return try await exec.run {
             let chapterDescriptor = store.storeStdValue(chapter)
             defer { store.removeStdValue(chapterDescriptor) }
-            let desc = try store.vm.call("get_page_list", chapterDescriptor)
+            let desc: Int32 = try store.vm.call("get_page_list", chapterDescriptor)
             guard desc >= 0, var pages = store.readStdValue(desc) as? [Page] else {
                 store.removeStdValue(desc)
                 throw SourceError.vmCallFailed("get_page_list")
@@ -155,7 +149,7 @@ actor SourceActor {
         return try await exec.run {
             let urlDescriptor = store.storeStdValue(url)
             defer { store.removeStdValue(urlDescriptor) }
-            let desc = try store.vm.call("handle_url", urlDescriptor)
+            let desc: Int32 = try store.vm.call("handle_url", urlDescriptor)
             guard desc >= 0, let deepLink = store.readStdValue(desc) as? DeepLink else {
                 store.removeStdValue(desc)
                 throw SourceError.missingValue
