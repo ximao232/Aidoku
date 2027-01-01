@@ -66,7 +66,7 @@ struct SubVideoCard: View {
                 .font(.system(size: 11))
                 .foregroundColor(.secondary)
                 .lineLimit(1)
-                .frame(maxWidth: .infinity, height: 15, alignment: .leading)
+                .frame(maxWidth: .infinity, minHeight: 15, maxHeight: 15, alignment: .leading)
         }
         .foregroundColor(.primary)
         .contentShape(Rectangle())

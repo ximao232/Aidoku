@@ -3,6 +3,7 @@ import Foundation
 import SwiftUI
 import UIKit
 import ImageIO
+import JavaScriptCore
 import CommonCrypto
 
 struct SubRemoteImage: View {
