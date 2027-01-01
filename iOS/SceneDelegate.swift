@@ -1638,7 +1638,12 @@ struct SubSourceView: View {
                         ForEach(model.items) { item in
                             NavigationLink(destination: SubDetailView(source: source, item: item)) {
                                 HStack(spacing: 10) {
-                                    SubRemoteImage(url: item.image, decodeJS: source.str("coverDecodeJs"), headers: SubParser.defaultHeaders(source), xorKey: Int(source.str("coverXor")) ?? 0).frame(width: 80, height: 110).cornerRadius(6)
+                                    SubRemoteImage(
+                                        url: item.image,
+                                        decodeJS: source.str("coverDecodeJs"),
+                                        headers: SubParser.defaultHeaders(source),
+                                        xorKey: Int(source.str("coverXor")) ?? 0
+                                    ).frame(width: 80, height: 110).cornerRadius(6)
                                     VStack(alignment: .leading, spacing: 4) {
                                         Text(item.title).font(.body).lineLimit(3)
                                         if !item.pubDate.isEmpty { Text(item.pubDate).font(.caption).foregroundColor(.secondary) }
